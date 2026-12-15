@@ -10,11 +10,41 @@
    one, which then wins over the banks.
 
    Layouts: "std" (MBR only: Nordic DFU boards and the Pro Micro "nosd" build): stub at 0x1000, banks at
-   0x10000 / 0x70000. "sd" (Pro Micro with the SoftDevice area kept): stub at 0x26000, banks at 0x30000 /
-   0x8E000, ending at the pairing page (0xEC000). */
+   0x10000 / 0x70000. "sd" (Pro Micro with the SoftDevice area kept): stub at 0x27000 (a smaller SoftDevice
+   jumps to its own end, where the installer puts the stub's vector table), banks at 0x30000 /
+   0x8E000, ending at the pairing page (0xEC000). "833_uf2" (nRF52833, MBR only): stub at 0x1000, banks at
+   0x10000 / 0x30000. "833_sd" (nRF52833 with S140 7.3.0, up to 0x27000): stub at 0x27000, banks at
+   0x32000 / 0x48000, ending below the pairing page (0x5F000). "valve" (the Index HMD and NekoVR receiver radios, Valve's
+   serial-DFU bootloader): stub at 0x26000, banks at 0x40000 / 0x88000 (to 0xD0000).
+   The stub's payload: beside it on Nordic DFU boards (their bootloader writes one image from the app start), deflated
+   (inflate.h); on UF2 boards of "std" / "833_uf2" past bank B (0xD0000 / 0x50000, below the pairing page), deflated;
+   "sd" / "833_sd": in bank B's place (lz_unpack.h); "valve": beside it (lz_unpack.h). See ld/stub_*.ld. */
 #include <stdint.h>
+#include "dongle.h"
 
-#if BANK_LAYOUT_SD
+#if defined(NRF52833_XXAA) != (BANK_LAYOUT_833_UF2 || BANK_LAYOUT_833_SD)
+#error "Select a supported flash layout for the target SoC"
+#endif
+
+#if BANK_LAYOUT_VALVE
+/* The Valve radios (Index HMD, NekoVR receiver): S140 6.1.1 below 0x26000, the stub and its payload from 0x26000 (what
+   Valve's bootloader installs and checks), the banks above it up to 0xD0000. 0xD0000-0xDEFFF stays as it was: the
+   pages below the bootloader are where Valve's stock app keeps its data (the bootloader keeps them across app
+   updates), so a radio restored to it doesn't find our firmware there. 0xDF000: the pairing page; 0xE0000: the
+   bootloader. */
+#define BANK_A          0x00040000u
+#define BANK_B          0x00088000u
+#define BANK_SIZE       0x00048000u
+#elif BANK_LAYOUT_833_UF2
+/* UF2 without SoftDevice, app at 0x1000. Keep the original receiver storage at 0x6E000. */
+#define BANK_A          0x00010000u
+#define BANK_B          0x00030000u
+#define BANK_SIZE       0x00020000u
+#elif BANK_LAYOUT_833_SD
+#define BANK_A          0x00032000u
+#define BANK_B          0x00048000u
+#define BANK_SIZE       0x00016000u
+#elif BANK_LAYOUT_SD
 #define BANK_A          0x00030000u
 #define BANK_B          0x0008E000u
 #define BANK_SIZE       0x0005E000u
@@ -23,6 +53,9 @@
 #define BANK_B          0x00070000u
 #define BANK_SIZE       0x00060000u
 #endif
+/* The pairing page: the board's (doorman/boards): Index 0xDF000 (last before Valve's bootloader at 0xE0000),
+   833 0x5F000, Nordic DFU boards 0xDA000 (Nordic's bootloader is at 0xE0000), others 0xEC000. */
+#define PAIR_PAGE       BOARD_PAIR_PAGE
 #define BANK_IMAGE_OFS  0x1000u            /* header page, then the image */
 #define BANK_IMAGE_MAX  (BANK_SIZE - BANK_IMAGE_OFS)
 #define BANK_MAGIC      0x4B42484Fu        /* "OHBK" */

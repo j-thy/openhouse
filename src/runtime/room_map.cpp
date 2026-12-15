@@ -74,7 +74,16 @@ Eigen::Matrix3d Leveling(double pitch, double roll, int method) {
   return rows;
 }
 
+namespace {
+// A base's calibration comes with its OOTX, every few seconds while it is in view.
+constexpr double kVisibleFor = 20.0;
+double (*clockForTest)() = nullptr;
+}  // namespace
+
+void RoomMap::SetClockForTest(double (*clock)()) { clockForTest = clock; }
+
 double RoomMap::Now() {
+  if (clockForTest) return clockForTest();
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
@@ -98,6 +107,8 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
         base.observations = b.value("observations", 0);
         base.storedObservations = base.observations;
         base.origin = b.value("origin", false);
+        // (a room saved before levels were averaged: one levelled by the devices counts as settled)
+        base.levelSamples = b.value("levelSamples", base.origin && base.rotationVariance < 1e-4 ? kSettledSamples : 0);
         // A base the room solver placed from many keyframes in an earlier session:
         // the next session's first solves (a keyframe or two) refine it gently instead
         // of replacing it at once.
@@ -152,7 +163,12 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
         }
       }
     }
+    std::map<uint32_t, Bluetooth> bluetooth;
+    if (j.contains("bluetooth") && j.at("bluetooth").is_array())
+      for (const auto& b : j.at("bluetooth"))
+        if (b.is_object() && b.contains("serial")) bluetooth[b.at("serial").get<uint32_t>()] = {b.value("name", std::string()), b.value("id", std::string())};
     rooms_ = std::move(rooms);
+    bluetooth_ = std::move(bluetooth);
     for (auto& [serial, c] : configs) configs_[serial] = c;
     for (auto& [serial, f] : frames) frames_[serial] = std::move(f);
     active_ = -1;
@@ -180,6 +196,7 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
         json jb = {{"serial", serial}, {"pose", PoseJson(b.worldFromBase)},
                    {"positionVariance", b.positionVariance}, {"rotationVariance", b.rotationVariance},
                    {"observations", b.observations}, {"origin", b.origin}};
+        if (b.origin) jb["levelSamples"] = b.levelSamples;
         if (b.resetCount) jb["resetCount"] = *b.resetCount;
         bases.push_back(jb);
       }
@@ -197,7 +214,9 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
       }
       configs.push_back(jc);
     }
-    const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}};
+    json bluetooth = json::array();
+    for (const auto& [serial, b] : bluetooth_) bluetooth.push_back({{"serial", serial}, {"name", b.name}, {"id", b.id}});
+    const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}, {"bluetooth", bluetooth}};
     const std::filesystem::path target(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
@@ -248,9 +267,18 @@ bool RoomMap::ImportSteamDatabase(const std::string& text, std::string* error) {
           base.serial = b.at("base_serial_number").get<uint32_t>();
           base.worldFromBase = worldFromGlobal * baseFromGlobal.inverse();
           const double variance = target.value("variance", 0.0);
-          base.positionVariance = std::max(variance, 1e-6);
-          base.rotationVariance = std::max(variance, 1e-6);
           base.origin = variance == 0.0 && p[4] == 0 && p[5] == 0 && p[6] == 0;
+          // The other bases' poses: SteamVR's, maybe from long ago (bases moved since, a room from
+          // another tool), with SteamVR's own variance of about a millimetre. Trusted that much, a
+          // stale one was fought instead of corrected: the devices refused its light and made no
+          // keyframes to correct it with. A starting guess instead, refined by the light like a
+          // base being learned (and the room isn't settled until it is).
+          base.positionVariance = base.origin ? std::max(variance, 1e-6) : std::max(variance, kImportedPositionVariance);
+          base.rotationVariance = base.origin ? std::max(variance, 1e-6) : std::max(variance, kImportedRotationVariance);
+          // SteamVR's heading, origin and floor are kept; its level (the stock driver's, from Valve's
+          // accelerometers, maybe years ago) is no better than a base's own accelerometer, so the
+          // devices level the room as they do a new one (RefineOriginTilt) before it's settled.
+          if (base.origin) base.rotationVariance = kImportedLevelVariance;
           base.observations = 1;
           room.bases[base.serial] = base;
         }
@@ -346,11 +374,17 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   seenResetCount_[serial] = resetCount;
   CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
 
-  if (!firstSighting) return;
-  // Choose the room: keep the active one if it has this base or other visible bases.
+  const double now = Now();
+  lastSeen_[serial] = now;
+  // Choose the room when a base first shows up, and whenever one the active room doesn't have
+  // is seen: walking from one room into another, the second room's bases are already known
+  // this session, and with first sightings alone the first room was kept for good.
+  if (!firstSighting && (active_ < 0 || rooms_[size_t(active_)].bases.count(serial))) return;
+  // Visible: seen in the last kVisibleFor seconds, not at any time this session (then a room
+  // once seen was "visible" forever and never left).
   auto visibleIn = [&](const Room& room) {
     int n = 0;
-    for (const auto& [s, c] : seenResetCount_) n += room.bases.count(s) != 0;
+    for (const auto& [s, t] : lastSeen_) n += room.bases.count(s) != 0 && now - t < kVisibleFor;
     return n;
   };
   if (active_ >= 0 && (rooms_[size_t(active_)].bases.count(serial) || visibleIn(rooms_[size_t(active_)]) > 0)) {
@@ -449,7 +483,7 @@ void RoomMap::SetOotxFrame(uint32_t serial, const std::vector<uint8_t>& frame) {
 void RoomMap::SetConflictedBases(std::set<uint32_t> bases) {
   if (bases == conflictedBases_) return;
   for (uint32_t serial : bases) solvedTarget_.erase(serial);
-  if (bases.contains(Origin())) levelTarget_.reset();
+  if (bases.contains(Origin())) { levelTarget_.reset(); levelUp_.reset(); }
   conflictedBases_ = std::move(bases);
   ++revision_;
   ++bumps_;  // Discard room solves that used observations from before the conflict.
@@ -478,6 +512,21 @@ bool RoomMap::Empty() const {
 bool RoomMap::EstablishOrigin(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance) {
   Room* room = ActiveRoom();
   if (!room || !room->bases.empty() || Conflicted(serial)) return false;
+  // On 1.0, the C/slave station is timed off the B/master; the master is the steadier reference and
+  // the better origin. A far, weakly-seen slave as origin gave each device a different idea of where it
+  // is (596976F2 2026-12-06: calibrated 20 deg apart by two devices, the room hung off it and devices
+  // kept flying off and reacquiring). The master usually bootstraps within the same moment, so defer the
+  // slave's origin briefly and let the master take it. 2.0 stations are independent: any origin is fine.
+  if (const auto me = configs_.find(serial);
+      me != configs_.end() && me->second.first.model < 2 && me->second.second.mode == 3) {
+    bool masterSeen = false;
+    for (const auto& [other, cd] : configs_)
+      if (other != serial && cd.first.model < 2 && cd.second.mode == 2) { masterSeen = true; break; }
+    if (masterSeen) {
+      if (masterWaitRoom_ != room->id) { masterWaitRoom_ = room->id; masterWaitStart_ = clock_; }
+      if (clock_ - masterWaitStart_ < kMasterOriginWait) return false;  // the master takes the origin
+    }
+  }
   RoomBase base;
   base.serial = serial;
   keptGravity_.erase(serial);
@@ -554,7 +603,9 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
     mpv = a->second.positionVariance + positionVariance;
     mrv = a->second.rotationVariance + rotationVariance;
   }
-  if (Locked(*target)) return;
+  // Relearning: the room solver re-places it from fresh keyframes; against the old pose meanwhile, every device's
+  // view disagreed and loosened it over and over (a base 30 cm off, called knocked by the solver).
+  if (Locked(*target) || target->relearn) return;
   const double dp = (measured.translation() - target->worldFromBase.translation()).norm();
   const double dr = Angle(measured.rotation(), target->worldFromBase.rotation());
   const bool uncertain = target->positionVariance > 0.01;
@@ -590,6 +641,19 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   ++target->observations;
   if (seenResetCount_.count(target->serial)) target->resetCount = seenResetCount_[target->serial];
   Changed();
+}
+
+bool RoomMap::Stuck(uint32_t serial) {
+  const double now = clock_;
+  // A device's filter calling a base off (Observe) loosens it at once; the room solver takes it from there.
+  // Taking mixed keyframes for every such base had the solver nudging it from one keyframe at a time, and the
+  // next device calling it off again, over and over (mixed-1127 from scratch: 2 relearns -> 15).
+  constexpr double kStuckFor = 20;
+  const RoomBase* b = Base(serial);
+  if (!b || b->origin || (!b->relearn && b->positionVariance < 0.01)) { untrustedSince_.erase(serial); return false; }
+  const auto since = untrustedSince_.emplace(serial, now).first->second;
+  if (now < since) untrustedSince_[serial] = now;
+  return now - since >= kStuckFor;
 }
 
 uint32_t RoomMap::Origin() const {
@@ -767,6 +831,12 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   // fastmotionindex's jumps > 5 cm 92 -> 28, spin-01's 258 -> 49 (12; 5-10 also helped);
   // vrchat-01 and ms4-01 unchanged.
   if (found == room->bases.end() && keyframes < kMinLocateKeyframes) return;
+  // One the room has stopped trusting (relearning, or called off by a device) is placed as anew, from as many: a
+  // solve from one keyframe (rms 621 urad) made a station called off by 10 cm learned at once, every device then
+  // taking its light.
+  if (found != room->bases.end() && !found->second.origin && (found->second.relearn || found->second.positionVariance >= 0.01) &&
+      keyframes < kMinLocateKeyframes)
+    return;
   if (found == room->bases.end()) {
     RoomBase base;
     base.serial = serial;
@@ -917,6 +987,21 @@ void RoomMap::Advance(double time) {
   }
 }
 
+// The tilt variance the devices' filters give is no guide: in replays it said 0.04-0.15 deg while
+// the next estimate differed by 0.4-2.8 deg. Settled: no new level for kQuiet seconds, and none
+// still gliding in. A stored room that isn't re-levelled when it loads is settled at once.
+bool RoomMap::LevelSettled() const {
+  constexpr double kApplied = 0.05 * 0.017453292519943295;
+  const Room* room = Active();
+  if (!room) return false;
+  for (const auto& [serial, b] : room->bases) {
+    if (!b.origin) continue;
+    if (b.levelSamples < kSettledSamples) return false;
+    return !levelTarget_ || Eigen::AngleAxisd(*levelTarget_ * b.worldFromBase.rotation().transpose()).angle() < kApplied;
+  }
+  return false;
+}
+
 bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time) {
   constexpr double kLevelSlew = 0.05 * 0.017453292519943295, kFirstLevelSlew = 2.0 * 0.017453292519943295;  // rad/s
   Room* room = ActiveRoom();
@@ -924,14 +1009,59 @@ bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& til
   auto found = room->bases.find(serial);
   if (found == room->bases.end() || !found->second.origin) return false;
   RoomBase& origin = found->second;
-  if (tiltVariance < 0.5 * origin.rotationVariance) {
-    levelTarget_ = Leveling(tilt[0], tilt[1], 0);
-    origin.rotationVariance = tiltVariance;
-    const double angle = Eigen::AngleAxisd(*levelTarget_ * origin.worldFromBase.rotation().transpose()).angle();
-    if (angle > 0.0017) {
+  // The room's level is the average of the devices' estimates of the origin's tilt, over time and over
+  // devices, not the surest one. A device's estimate wanders 1.5-4 deg within a session (its accelerometer's
+  // error shows in it differently as it's held one way or another) while the devices' averages agree to about
+  // 0.5 deg; the claimed variance is no guide (0.04-0.15 deg claimed). Taking the surest estimate re-levelled
+  // rooms by 1-4.5 deg, somewhere else every session, and a stored room by 0.9 deg two minutes in: the floor
+  // tilted. One estimate is taken every kSampleEvery, from whichever device is tracking from the origin, and
+  // moves the level by 1/n of the way to it (n capped at kMaxSamples, so a level that was wrong still follows,
+  // slowly). The first replaces the level the origin's own accelerometer gave. The count is kept with the room.
+  constexpr double kSampleEvery = 2, kUnconverged = 1.0 * 1.0 * 3.046174197867086e-4;   // (1 deg)^2
+  // The origin's variance as the room solver and the filters' recorded tilt see it: (0.25 deg)^2 after the first
+  // estimate, as a device's first level was given before, and smaller with more.
+  constexpr double kSampleVariance = 0.25 * 0.25 * 3.046174197867086e-4;
+  constexpr int kMaxSamples = 200;
+  constexpr double kNewLevel = 0.2 * 0.017453292519943295;
+  // Far from the level, an estimate is wrong, whatever it claims: in fast swings and spins estimates 15-25
+  // deg off passed as converged, and even at 1/31 weight each tilted a stored room by 0.5-0.8 deg. Devices
+  // that are fine disagree by 2-3 deg at most; a level from the origin's accelerometer alone can be 4-5 deg
+  // off, so a level still being learned takes more.
+  constexpr double kOutlierSettled = 3.0 * 0.017453292519943295, kOutlierLearning = 8.0 * 0.017453292519943295;
+  const Eigen::Vector3d upNow = origin.worldFromBase.rotation().transpose() * Eigen::Vector3d::UnitY();
+  const Eigen::Vector3d upEstimate = Leveling(tilt[0], tilt[1], 0).transpose() * Eigen::Vector3d::UnitY();
+  const double off = std::acos(std::clamp((levelUp_ ? *levelUp_ : upNow).dot(upEstimate), -1.0, 1.0));
+  const bool outlier = off > (origin.levelSamples >= kSettledSamples ? kOutlierSettled : kOutlierLearning) &&
+                       origin.levelSamples > 0;   // (the first device level replaces the accelerometer's, whatever it is)
+  if (tiltVariance < kUnconverged && !outlier && !(advanceTime_ - levelSampleAt_ < kSampleEvery)) {
+    levelSampleAt_ = advanceTime_;
+    const int n = std::min(origin.levelSamples + 1, kMaxSamples);
+    // Averaged as the world's up seen from the origin (its base frame): only the tilt. A whole rotation
+    // averaged toward the estimate's (heading 0) turned a stored room's heading too, ~1 deg a sample.
+    const Eigen::Matrix3d now = origin.worldFromBase.rotation();
+    if (origin.levelSamples == 0) {
+      levelUp_ = upEstimate;
+    } else {
+      if (!levelUp_) levelUp_ = Eigen::Vector3d(now.transpose() * Eigen::Vector3d::UnitY());   // a stored level
+      levelUp_ = (*levelUp_ + (upEstimate - *levelUp_) / double(n)).normalized();
+    }
+    // The least turn of the room that makes that direction the world's up (its heading stays).
+    const Eigen::Matrix3d next = Eigen::Quaterniond::FromTwoVectors(now * *levelUp_, Eigen::Vector3d::UnitY()).toRotationMatrix() * now;
+    // The variance only while the level is learned: the filters take it as the recorded tilt's, and a settled
+    // room's changing with every sample changed tracking in replays though the level moved 0.001 deg.
+    if (origin.levelSamples < kSettledSamples) origin.rotationVariance = std::max(kSampleVariance / n, 1e-7);
+    origin.levelSamples = n;
+    const double moved = levelTarget_ ? Eigen::AngleAxisd(next * levelTarget_->transpose()).angle()
+                                      : Eigen::AngleAxisd(next * origin.worldFromBase.rotation().transpose()).angle();
+    // Under kApplyMin from the room's level, nothing to turn: the average goes on in levelUp_, and the bases
+    // aren't touched (turning them by thousandths of a degree changed tracking in replays).
+    constexpr double kApplyMin = 0.05 * 0.017453292519943295;
+    if (levelTarget_ || moved >= kApplyMin || origin.levelSamples < kSettledSamples) levelTarget_ = next;
+    if (moved > kNewLevel) {
+      levelTargetAt_ = advanceTime_;
       char text[200];
-      std::snprintf(text, sizeof text, "Re-levelling room %s from %08X tilt by %.2f deg%s", room->id.c_str(), serial,
-                    angle * 57.29577951308232, levelled_ ? " (gradually)" : "");
+      std::snprintf(text, sizeof text, "Re-levelling room %s from %08X tilt by %.2f deg (%d estimates)%s", room->id.c_str(), serial,
+                    moved * 57.29577951308232, n, levelled_ ? " (gradually)" : "");
       Log(text);
     }
   }
@@ -973,10 +1103,13 @@ void RoomMap::ForgetAll() {
   rooms_.clear();
   active_ = -1;
   seenResetCount_.clear();
+  lastSeen_.clear();
   lastObservation_.clear();
   relearned_.clear();
   levelTarget_.reset();
-  levelTime_ = advanceTime_ = std::numeric_limits<double>::quiet_NaN();
+  levelUp_.reset();
+  levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();
+  levelTime_ = advanceTime_ = levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();
   solvedTarget_.clear();
   levelled_ = false;
   accel_.clear();

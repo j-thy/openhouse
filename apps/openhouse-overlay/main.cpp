@@ -22,8 +22,12 @@
 #include <array>
 #include <chrono>
 #include <string>
+#include <optional>
 #include <thread>
 #include "common/crash_log.hpp"
+#include "common/desktop_identity.hpp"
+#include "common/ui_fonts.hpp"
+#include "common/ui_scale.hpp"
 #include "driver_check.hpp"
 #include <cstdlib>
 #include <vector>
@@ -39,6 +43,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <timeapi.h>
 #endif
 
 namespace {
@@ -87,23 +92,50 @@ GLuint UploadRgba(const uint8_t* rgba, int w, int h) {
 }
 
 // ---- the desktop window ----
+// A desktop notification (Linux): repeater warnings. Windows shows them in the headset instead.
+void DesktopNotify(const std::string& text) {
+#ifndef _WIN32
+  std::string q = "'";
+  for (char c : text) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  q += "'";
+  std::system(("notify-send openhouse " + q + " >/dev/null 2>&1 &").c_str());
+#else
+  (void)text;
+#endif
+}
+
 int RunDesktop() {
-  // OPENHOUSE_OVERLAY_SCALE=2 (testing): the window drawn as the VR overlay is, at its size.
-  const char* scaleEnv = std::getenv("OPENHOUSE_OVERLAY_SCALE");
-  const int scale = scaleEnv && std::atoi(scaleEnv) > 1 ? std::atoi(scaleEnv) : 1;
-  GLFWwindow* window = scale > 1 ? glfwCreateWindow(kTextureWidth, kTextureHeight, "openhouse", nullptr, nullptr)
-                                 : glfwCreateWindow(1280, 800, "openhouse", nullptr, nullptr);
+  constexpr int kBaseW = 1280, kBaseH = 800;
+  const bool snapshot = std::getenv("OPENHOUSE_OVERLAY_SNAPSHOT") != nullptr;
+  lh::ui::ScaleChoice scaleChoice = lh::ui::LoadScaleChoice();
+  float activeScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, "OPENHOUSE_OVERLAY_SCALE", snapshot);
+  lh::ui::DesktopIdentity("openhouse", "openhouse.png", "openhouse");   // Wayland: the icon comes from the menu entry of that name
+  GLFWwindow* window = lh::ui::CreateFixedAspectWindow(kBaseW, kBaseH, activeScale, "openhouse");
   if (!window) { std::fprintf(stderr, "openhouse-overlay: can't open a window\n"); return 1; }
+  bool scaleDirty = false, scaleSave = false;
+  glfwSetWindowUserPointer(window, &scaleDirty);
+  glfwSetWindowContentScaleCallback(window, [](GLFWwindow* w, float, float) {
+    if (auto* dirty = static_cast<bool*>(glfwGetWindowUserPointer(w))) *dirty = true;
+  });
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
   GLFWimage icon{kLogoSize, kLogoSize, const_cast<unsigned char*>(kLogoRgba)};
   glfwSetWindowIcon(window, 1, &icon);
   ImGui::CreateContext();
-  Ui::SetUpImGui(scale);
+  lh::ui::AppFonts fonts;
+  Ui::SetUpImGui(activeScale);
   ImGui_ImplGlfw_InitForOpenGL(window, true);
   ImGui_ImplOpenGL2_Init();
   Ui ui(TelemetryPort());
   ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
+  if (!snapshot) {
+    ui.SetScaleDrawer([&] {
+      if (lh::ui::DrawScaleCombo("##scale", scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+        scaleDirty = true;
+        scaleSave = true;
+      }
+    });
+  }
   double next = glfwGetTime();
   int frame = 0;
   while (!glfwWindowShouldClose(window) && !ui.QuitRequested()) {
@@ -119,11 +151,30 @@ int RunDesktop() {
     if (wait > 0) glfwWaitEventsTimeout(wait);
     else glfwPollEvents();
     next = glfwGetTime();
+    if (scaleDirty && !snapshot) {
+      scaleDirty = false;
+      const float nextScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, "OPENHOUSE_OVERLAY_SCALE", false, window);
+      if (std::fabs(nextScale - activeScale) > 0.001f) {
+        activeScale = nextScale;
+        lh::ui::ApplyWindowScale(window, kBaseW, kBaseH, activeScale);
+        Ui::SetUpImGui(activeScale);
+      }
+      if (scaleSave) {
+        lh::ui::SaveScaleChoice(scaleChoice);
+        scaleSave = false;
+      }
+    }
     ui.Poll(glfwGetTime());
     ImGui_ImplOpenGL2_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+    fonts.Apply();
     ImGui::NewFrame();
+    if (!snapshot && lh::ui::HandleScaleShortcuts(scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+      scaleDirty = true;
+      scaleSave = true;
+    }
     ui.Draw(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+    for (const auto& a : ui.TakeAlerts()) DesktopNotify(a);
     ImGui::Render();
     int w, h;
     glfwGetFramebufferSize(window, &w, &h);
@@ -218,10 +269,21 @@ int RunOverlay() {
     return 1;
   }
   ImGui::CreateContext();
+  lh::ui::AppFonts fonts;
   Ui::SetUpImGui(2);
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2(float(kTextureWidth), float(kTextureHeight));
   io.BackendPlatformName = "openhouse-openvr";
+  // Each frame takes all its input at once (the latest position, the summed scroll). Trickled, ImGui took
+  // one change of input kind a frame: the laser's move and a thumb resting on the trackpad (a scroll every
+  // frame) arrived faster than that, and the cursor fell seconds behind. A click inside one frame is kept
+  // below by handing its release over the frame after.
+  io.ConfigInputTrickleEventQueue = false;
+#ifdef _WIN32
+  timeBeginPeriod(1);   // sleep_for(16 ms) slept two 15.6 ms timer ticks: ~32 frames a second, not ~60
+#endif
+  std::array<bool, 3> pressedThisFrame{};
+  std::vector<int> releaseNextFrame;
   ImGui_ImplOpenGL2_Init();
   Ui ui(TelemetryPort());
   ui.SetInVR(true);
@@ -233,13 +295,14 @@ int RunOverlay() {
   ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
 
   auto last = std::chrono::steady_clock::now();
-  bool running = true, notified = false;
+  bool running = true;
+  int notified = 0;   // the last notice shown in the headset (its generation)
   while (running) {
     // In the headset too: the desktop dialog isn't seen with it on.
     // SteamVR's own notification in the headset: a replaced driver stays until dismissed, a new
     // release is a passing one.
-    if (!notified && !openhouse::overlay::NoticeText().empty()) {
-      notified = true;
+    if (!openhouse::overlay::NoticeText().empty() && openhouse::overlay::Notice().generation != notified) {
+      notified = openhouse::overlay::Notice().generation;
       if (vr::IVRNotifications* n = vr::VRNotifications()) {
         const bool replaced = openhouse::overlay::Notice().kind == openhouse::overlay::NoticeKind::Replaced;
         const std::string text = openhouse::overlay::NoticeText() + (replaced ? ". Open openhouse in the dashboard to reinstall" : "");
@@ -259,14 +322,28 @@ int RunOverlay() {
         vr::VRSystem()->AcknowledgeQuit_Exiting();
         running = false;
       }
+    // A frame's pointer moves and scrolls go to ImGui as one position and one scroll: ImGui takes one
+    // change of input kind per frame, and the laser's move every frame alternating with a thumb resting
+    // on the trackpad (a scroll every frame) queued faster than it drained, so the cursor fell seconds
+    // behind. Clicks keep their place: the position is handed over before each.
+    std::optional<ImVec2> pointer;
+    float wheelX = 0, wheelY = 0;
+    for (int b : releaseNextFrame) io.AddMouseButtonEvent(b, false);   // pressed and released last frame
+    releaseNextFrame.clear();
+    pressedThisFrame.fill(false);
+    const auto flushPointer = [&] { if (pointer) io.AddMousePosEvent(pointer->x, pointer->y); pointer.reset(); };
     while (overlay->PollNextOverlayEvent(main, &event, sizeof event)) {
       switch (event.eventType) {
-        case vr::VREvent_MouseMove: io.AddMousePosEvent(event.data.mouse.x, MouseY(event.data.mouse.y)); break;
+        case vr::VREvent_MouseMove: pointer = ImVec2(event.data.mouse.x, MouseY(event.data.mouse.y)); break;
         case vr::VREvent_MouseButtonDown:
         case vr::VREvent_MouseButtonUp: {
           const int button = event.data.mouse.button == vr::VRMouseButton_Right ? 1 : event.data.mouse.button == vr::VRMouseButton_Middle ? 2 : 0;
-          io.AddMousePosEvent(event.data.mouse.x, MouseY(event.data.mouse.y));
-          io.AddMouseButtonEvent(button, event.eventType == vr::VREvent_MouseButtonDown);
+          pointer = ImVec2(event.data.mouse.x, MouseY(event.data.mouse.y));
+          flushPointer();
+          const bool down = event.eventType == vr::VREvent_MouseButtonDown;
+          if (!down && pressedThisFrame[size_t(button)]) releaseNextFrame.push_back(button);
+          else io.AddMouseButtonEvent(button, down);
+          if (down) pressedThisFrame[size_t(button)] = true;
           break;
         }
         case vr::VREvent_KeyboardDone: {
@@ -280,14 +357,30 @@ int RunOverlay() {
         case vr::VREvent_KeyboardClosed:
           ui.CancelTrackerName(event.data.keyboard.uUserValue);
           break;
-        case vr::VREvent_ScrollSmooth: io.AddMouseWheelEvent(event.data.scroll.xdelta, event.data.scroll.ydelta); break;
-        case vr::VREvent_FocusLeave: io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); break;
+        case vr::VREvent_ScrollSmooth: wheelX += event.data.scroll.xdelta; wheelY += event.data.scroll.ydelta; break;
+        case vr::VREvent_FocusLeave: pointer = ImVec2(-FLT_MAX, -FLT_MAX); break;
         default: break;
       }
     }
+    flushPointer();
+    if (wheelX != 0 || wheelY != 0) io.AddMouseWheelEvent(wheelX, wheelY);
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
     ui.Poll(seconds);
+    // Alerts go out with the dashboard closed too: an interference warning matters mid-game
+    for (const auto& a : ui.TakeAlerts()) {
+#ifdef _WIN32
+      if (vr::IVRNotifications* n = vr::VRNotifications()) {
+        vr::NotificationBitmap_t logo;
+        logo.m_pImageData = const_cast<uint8_t*>(kLogoRgba);
+        logo.m_nWidth = kLogoSize; logo.m_nHeight = kLogoSize; logo.m_nBytesPerPixel = 4;
+        vr::VRNotificationId id = 0;
+        n->CreateNotification(main, 0, vr::EVRNotificationType_Transient, a.c_str(), vr::EVRNotificationStyle_Application, &logo, &id);
+      }
+#else
+      DesktopNotify(a);
+#endif
+    }
     // Drawn only while the dashboard shows it; otherwise it keeps reading the driver, slowly.
     if (!overlay->IsOverlayVisible(main)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -297,6 +390,7 @@ int RunOverlay() {
     io.DeltaTime = std::max(1e-4f, std::chrono::duration<float>(now - last).count());
     last = now;
     ImGui_ImplOpenGL2_NewFrame();
+    fonts.Apply();
     ImGui::NewFrame();
     ui.Draw(float(kTextureWidth), float(kTextureHeight));
     ImGui::Render();

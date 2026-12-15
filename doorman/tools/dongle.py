@@ -8,26 +8,41 @@
   dongle.py stats | link on|off | listen [SECS]   tracker link counters / frame rates
   dongle.py signal [SECS [SLOT]]     signal strength both ways + where polls get lost
   dongle.py slots | pair [SECS [SLOT [any]]] | forget SLOT|all | channels | slotstats SLOT
+  dongle.py home [MASK]              hop channels of its own (0x00FF / 0xFF00 for two side by side;
+                                     0xFFFF = all 16; at least 4 channels (5 before fw 0x003A, 8 before 0x0030); RAM only, a replug clears it)
+  dongle.py sync [SECS] | on|off      in step with other dongles (fw 0x0035+): leading/following, error, slot
   dongle.py crash-test 1             deliberate HardFault (tests the crash record)
   dongle.py bank-update [DIR]        update over USB: write the bank it isn't running from
                                      DIR/doorman_dongle_<board>_a.bin / _b.bin, restart into it
+  dongle.py repeater status [SECS]   a main: its repeaters, per slot loss, main alone, relayed; a repeater
+                                     (on USB): sync and what it hears (cmds 0x3C-0x3F, protocol.md)
+  dongle.py repeater set MAIN [ID]   make this dongle a repeater of the dongle MAIN (both plugged in)
+  dongle.py repeater clear           back to a normal dongle (its main, if plugged in, stops asking it)
+  dongle.py repeater use on|off [ID] on a main: ask repeater ID (default 0) or not
   DONGLE=Kuroshin dongle.py ...      with several dongles: the one whose name or serial has this
 Only touches 6767:0727 devices and UF2 drives with INFO_UF2.TXT; never Valve dongles (28de:*).
 """
-import glob, os, shutil, struct, subprocess, sys, time
+import glob, os, pathlib, shutil, struct, subprocess, sys, time
 import hid
 
 VID, PID = 0x6767, 0x0727
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "..", "dongle-fw", "build")
 
-def open_dev():
-    want = os.environ.get("DONGLE", "")   # pick one of several: part of its name or serial
+def dongles(prefix="Doorman "):
     for d in hid.enumerate(VID, PID):
-        name, serial = d.get("product_string") or "", d.get("serial_number") or ""
-        if name.startswith("Doorman Dongle") and d.get("interface_number", 0) <= 0 and (want in name or want in serial):
-            return hid.Device(path=d["path"])
-    sys.exit("dongle app not found (6767:0727 'Doorman Dongle')")
+        if (d.get("product_string") or "").startswith(prefix) and d.get("interface_number", 0) <= 0: yield d
+
+def open_dev(want=None, prefix="Doorman "):
+    want = os.environ.get("DONGLE", "") if want is None else want   # with several: part of a name or serial
+    for d in sorted(dongles(prefix), key=lambda d: not d["product_string"].startswith("Doorman Dongle")):   # real dongles before the Index radio
+        if want in d["product_string"] or want in (d.get("serial_number") or ""): return hid.Device(path=d["path"])
+    if prefix == "Doorman Dongle":   # a radio build (Index, NekoVR) only updates through Valve's bootloader
+        for d in dongles():
+            name, serial = d["product_string"], d.get("serial_number") or ""
+            if want in name or want in serial:
+                sys.exit(f"{name} {serial} is a radio: dongle.py doesn't do this on radios (updates: openhouse-installer)")
+    sys.exit(f"dongle app not found (6767:0727 '{prefix}…'{' ' + want if want else ''})")
 
 _seq = 0
 def cmd(h, c, args=b"", timeout=1000):
@@ -68,8 +83,8 @@ def wait_drive(timeout=15):
         try_mount(); time.sleep(0.5)
     return None
 
-def info():
-    h = open_dev(); st, d = cmd(h, 0x01)
+def info(want=None):
+    h = open_dev(want); st, d = cmd(h, 0x01)
     magic, ver, variant, wdt, base, rr, up, id0, id1 = struct.unpack_from("<4sHBBIIIII", d)
     print(f"magic {magic} fw {ver:#06x} variant {'sd' if variant else 'nosd'} wdt {wdt} app@{base:#x}")
     print(f"resetreas {rr:#x} uptime {up/1000:.1f}s deviceid {id1:08x}{id0:08x} quick-crashes {d[52]} softdevice-in-flash {d[53]}"
@@ -83,8 +98,9 @@ def flash(arg):
     path = arg if arg.endswith(".uf2") else os.path.join(BUILD, f"doorman_dongle_{arg}.uf2")
     if not os.path.exists(path): sys.exit(f"{path} missing: run make in doorman/dongle-fw")
     drive = (find_uf2_drives() or [None])[0]
+    serial = None   # the dongle we rebooted: with several plugged in, the one to wait for (unknown if a drive was already up)
     if not drive:
-        h = open_dev(); cmd(h, 0x10); h.close()
+        h = open_dev(prefix="Doorman Dongle"); serial = h.serial or None; cmd(h, 0x10); h.close()
         print("dongle -> UF2 bootloader ...")
         drive = wait_drive()
         if not drive: sys.exit("UF2 drive did not appear (double-tap reset puts it there by hand)")
@@ -96,8 +112,9 @@ def flash(arg):
         pass   # the drive disappears when the bootloader restarts into the app
     t = time.time()
     while time.time() - t < 15:
-        if any((d.get("product_string") or "").startswith("Doorman Dongle") for d in hid.enumerate(VID, PID)):
-            time.sleep(0.3); info(); return
+        if any((d.get("product_string") or "").startswith("Doorman Dongle") and serial in (None, d.get("serial_number"))
+               for d in hid.enumerate(VID, PID)):
+            time.sleep(0.3); info(serial); return
         time.sleep(0.3)
     sys.exit("app did not come back within 15 s (check with bootinfo / dmesg)")
 
@@ -166,15 +183,31 @@ def channels():
         print(f"  {2400+d[2+k]} MHz  {'on ' if m >> k & 1 else 'OFF'}  loss {d[18+k]:3d}%")
     print("join requests heard", struct.unpack_from("<I", d, 34)[0], " network base", hex(struct.unpack_from("<I", d, 38)[0]))
 
+def board_name(board_id, softdevice):
+    """The board a dongle runs (cmd 0x01 byte 57, byte 6), from doorman/boards/*.json."""
+    import json
+    found = None
+    for p in sorted(pathlib.Path(__file__).resolve().parent.parent.joinpath("boards").glob("*.json")):
+        b = json.loads(p.read_text())
+        if b.get("kind") == "check" or b["id"] != board_id:
+            continue
+        if bool(b.get("softdevice")) == softdevice:
+            return p.stem
+        found = found or p.stem
+    if not found:
+        sys.exit(f"board id {board_id} isn't in doorman/boards")
+    return found
+
+
 def bank_update(folder):
     """Self-update of a two-bank board (dongle-fw/src/banks.h): no bootloader, no reset pin."""
     import zlib
-    h = open_dev()
+    h = open_dev(prefix="Doorman Dongle")
     st, d = cmd(h, 0x01)
     if d[59] not in (1, 2): sys.exit("older firmware without banks: update it through its bootloader (flash)")
     running = "a" if d[59] == 1 else "b"
     target = "b" if running == "a" else "a"
-    board = {1: "holyiot", 2: "pca10059", 3: "kuroshin"}.get(d[57], "sd" if d[6] else "nosd")
+    board = board_name(d[57], bool(d[6]))
     img = open(os.path.join(folder, f"doorman_dongle_{board}_{target}.bin"), "rb").read()
     img += b"\xff" * (-len(img) % 4)
     print(f"{board}: fw {d[4] | d[5] << 8:#06x} in bank {running.upper()}; writing {len(img)} bytes to bank {target.upper()}")
@@ -187,15 +220,134 @@ def bank_update(folder):
     st, r = cmd(h, 0x42)
     if st: sys.exit(f"commit failed ({st}): the CRC didn't match")
     print(f"committed (sequence {struct.unpack_from('<I', r)[0]}), restarting")
+    serial = h.serial or None   # come back to this dongle, not another one plugged in
     h.close()
     for _ in range(50):
         time.sleep(0.2)
         try:
-            h = open_dev(); st, d = cmd(h, 0x01)
+            h = open_dev(want=serial, prefix="Doorman Dongle"); st, d = cmd(h, 0x01)
             print(f"back: fw {d[4] | d[5] << 8:#06x} in bank {'A' if d[59] == 1 else 'B'}"); return
         except (SystemExit, TimeoutError, OSError, hid.HIDException):
             pass
     sys.exit("the dongle didn't come back")
+
+u32 = lambda b, o: struct.unpack_from("<I", b, o)[0]
+
+def role(h):
+    st, r = cmd(h, 0x3F, b"\xff")
+    if st == 1: sys.exit("this dongle's firmware has no repeaters: update it")
+    return dict(role=r[0], id=r[1], main=u32(r, 2), net=u32(r, 6), mask=r[10])
+
+def main_of(base, skip):
+    """The other plugged-in dongle whose network base is base, or None."""
+    for d in dongles():
+        if d.get("serial_number") == skip: continue
+        h = hid.Device(path=d["path"])
+        st, r = cmd(h, 0x3F, b"\xff")
+        if st == 0 and u32(r, 6) == base: return h
+        h.close()
+    return None
+
+def set_mask(h, mask, save):   # save: also write to flash now (stops the radio ~85 ms: setup only)
+    st, _ = cmd(h, 0x3C, bytes([mask, 1 if save else 0]))
+    if st: sys.exit(f"the main refused repeater mask {mask:#x} ({st})")
+
+def repeater(a):
+    h = open_dev(); me = role(h); c = a[0] if a else "status"
+    if c == "set":
+        if len(a) < 2: sys.exit("repeater set MAIN [ID]")
+        m = open_dev(a[1])
+        if m.serial == h.serial: sys.exit("MAIN must be another dongle")
+        mr = role(m)
+        if mr["role"]: sys.exit("MAIN is a repeater itself")
+        rid = int(a[2]) if len(a) > 2 else next((k for k in range(2) if not mr["mask"] >> k & 1), -1)
+        if rid not in (0, 1): sys.exit("the main already uses two repeaters (give ID 0 or 1)")
+        st, _ = cmd(h, 0x3F, bytes([1, rid]) + struct.pack("<I", mr["net"]))
+        if st: sys.exit(f"the dongle refused the role ({st})")
+        set_mask(m, mr["mask"] | 1 << rid, True)
+        print(f"repeater {rid} of network {mr['net']:#010x}. Unplug it, power it from a USB charger across the room."
+              "\nLED on with a short gap each second: following the main; fast blinking: searching.")
+    elif c == "clear":
+        if me["role"] == 0: sys.exit("not a repeater")
+        cmd(h, 0x3F, bytes(6))
+        m = main_of(me["main"], h.serial)
+        if m: set_mask(m, role(m)["mask"] & ~(1 << me["id"]), True); print("a normal dongle again; its main no longer uses it")
+        else: print(f"a normal dongle again; its main isn't plugged in: run 'repeater use off {me['id']}' on it later")
+    elif c == "use":
+        if len(a) < 2 or a[1] not in ("on", "off") or me["role"]: sys.exit("repeater use on|off [ID], on a main")
+        rid = int(a[2]) if len(a) > 2 else 0
+        set_mask(h, me["mask"] & ~(1 << rid) | (1 << rid if a[1] == "on" else 0), False)
+    elif c == "auto":
+        if me["role"] == 0 and me["mask"]: sys.exit("this dongle uses repeaters itself")
+        st, _ = cmd(h, 0x3F, bytes([1, 0]) + struct.pack("<I", 0))
+        if st: sys.exit(f"the dongle refused ({st}): firmware 0x0032+")
+        print("repeater, picks a main itself")
+    elif c == "mains":
+        if not me["role"]: sys.exit("mains: on a repeater")
+        st, d = cmd(h, 0x3D, b"\2")
+        if st: sys.exit("firmware too old (0x0032+)")
+        print("network     -dBm  loss  repeaters")
+        for k in range(8):
+            e = d[1 + 7 * k: 8 + 7 * k]
+            if not u32(e, 0): continue
+            loss = "?" if e[5] == 0xFF else f"{e[5]}%"
+            reps = "?" if e[6] == 0xFF else f"{bin(e[6] & 3).count('1')}{' relaying' if e[6] & 0x80 else ''}"
+            print(f"{u32(e, 0):#010x}  {e[4]:4}  {loss:>4}  {reps}")
+    elif c == "status":
+        secs = float(a[1]) if len(a) > 1 else 2
+        if me["role"]:
+            read = lambda: (cmd(h, 0x3D, b"\0")[1], cmd(h, 0x3D, b"\1")[1])
+            (a0, b0), _, (a1, b1) = read(), time.sleep(secs), read()
+            r = lambda x, y, o: (u32(y, o) - u32(x, o)) / secs
+            print(f"repeater {me['id']} of network {me['main']:#010x}: " + (f"following the main on {2400 + a1[3]} MHz, main at -{a1[16]} dBm"
+                  if a1[1] else "searching for the main") + f"; per s: cycles {r(a0, a1, 4):.0f}, NEEDs {r(a0, a1, 8):.0f}, answers {r(a0, a1, 12):.0f}")
+            for i in range(10):
+                if r(b0, b1, 1 + 4 * i) >= 0.5: print(f"  slot {i}: heard {r(b0, b1, 1 + 4 * i):.0f}/s at -{b1[41 + i]} dBm")
+            return
+        read = lambda: [cmd(h, 0x3E, p)[1] for p in (b"\0", b"\1\0", b"\1\4")] + [cmd(h, 0x23, bytes([i]))[1] for i in range(10)]
+        x, _, y = read(), time.sleep(secs), read()
+        d = lambda p, o: (u32(y[p], o) - u32(x[p], o)) / secs
+        print(f"main, network {me['net']:#010x}, repeaters in use {me['mask']:#x}, time reserved for them per cycle {y[0][34] | y[0][35] << 8} us"
+              + ((", relaying now" if y[0][36] == 1 else f", not relaying, repeater useless: tried again in {y[0][37]} s" if y[0][37]
+                 else ", not relaying (no loss)") if me['mask'] else ""))
+        st2, z = cmd(h, 0x3E, b"\2\0")
+        if not st2:
+            boards = {0: "Pro Micro", 1: "Holyiot", 2: "PCA10059", 3: "Kuroshin"}
+            leds = {0: "looking for a main", 1: "standby", 2: "relaying", 3: "weak signal"}
+            for k in range(2):
+                e = z[1 + 20 * k: 21 + 20 * k]   # base, id x8, board, fw x2, -dBm of main, led, -dBm at main, 0.1 s since
+                if not u32(e, 0): continue
+                print(f"  repeater {k}, wireless: {boards.get(e[12], '?')} {u32(e, 4):08X} fw {e[13] | e[14] << 8:#06x}, {leds.get(e[16], '?')}, "
+                      f"hears the main at -{e[15]} dBm, heard at -{e[17]} dBm, last asked {(e[18] | e[19] << 8) / 10:.1f} s ago")
+        for k in range(2):
+            o = 1 + 16 * k; ms = u32(y[0], o + 12)
+            if me["mask"] >> k & 1:
+                print(f"  repeater {k}: asked {d(0, o):.0f}/s, answered {d(0, o + 4):.0f}/s, taken {d(0, o + 8):.0f}/s, "
+                      + ("never answered" if ms == 0xFFFFFFFF else f"last answer {ms / 1000:.1f} s ago"))
+        print("  slot  polls/s   loss  main alone  relayed/s  taken/s  -dBm at repeater")
+        for i in range(10):
+            polls, ok = d(3 + i, 0), d(3 + i, 4)
+            if polls < 0.5: continue
+            pg, e = (1, 1 + 9 * i) if i < 6 else (2, 1 + 9 * (i - 4))   # 0x3E page 1: slots 0-5, 4-9
+            loss = 100 * (1 - min(ok, polls) / polls)
+            print(f"  {i:4d}  {polls:7.0f}  {loss:4.1f}%  {min(100, loss + 100 * d(pg, e) / polls):9.1f}%  {d(pg, e):9.0f}  {d(pg, e + 4):7.0f}  {y[pg][e + 8]}")
+    else: sys.exit("repeater status [SECS] | set MAIN [ID] | clear | use on|off [ID]")
+
+def sync(secs):
+    h = open_dev()
+    t = time.time()
+    while True:
+        st, d = cmd(h, 0x44)
+        if st: sys.exit("this dongle firmware can't run in step (0x0035+)")
+        mode, rank, cnt, slot8, n = d[0], d[1], d[2], d[3], d[4]
+        err, = struct.unpack_from("<h", d, 5)
+        hits, lost, root = struct.unpack_from("<3I", d, 7)
+        print(f"{['alone', 'leading', 'following'][mode] if mode < 3 else mode} rank {rank} cycle {cnt}/8 "
+              f"slot {slot8 * 8} us x {n} | error {err:+d} us, corrections {hits}, lost leader {lost}x, "
+              f"leader {root:08x}, beacon lag {d[19]} us, dongles heard {d[20]}"
+              + (" | windows %d heard %d behind %d room %d us" % (*struct.unpack_from("<3I", d, 21), d[33] * 8) if len(d) > 33 else ""))
+        if time.time() - t >= secs: break
+        time.sleep(1)
 
 def main():
     a = sys.argv[1:] or ["info"]
@@ -204,9 +356,14 @@ def main():
     elif c == "stats":
         h = open_dev(); st, d = cmd(h, 0x02)
         print(dict(zip("usb_rx usb_tx uptime_ms".split(), struct.unpack_from("<3I", d))))
+        print(dict(zip("asserts last_assert_line bus_resets suspends dma_defers max_task_gap_ms ms_since_command".split(),   # 0 before 0x0056
+                       struct.unpack_from("<4HIHI", d, 24))))
         for k in range(6):
             s = slot_stats(h, k)
             if s["polls"]: print(f"slot {k}:", s)
+    elif c == "sync" and len(a) > 1 and a[1] in ("on", "off"):
+        cmd(open_dev(), 0x44, bytes([1, 1 if a[1] == "off" else 0])); print("sync", a[1])
+    elif c == "sync": sync(float(a[1]) if len(a) > 1 else 0)
     elif c == "signal": signal(float(a[1]) if len(a) > 1 else 0, int(a[2]) if len(a) > 2 else 0)
     elif c == "slots": slots()
     elif c == "pair":
@@ -218,6 +375,18 @@ def main():
         print("pairing open" + (f" for slot {slot}" if slot >= 0 else "") + (", any unknown device" if anyd else ""))
     elif c == "forget": cmd(open_dev(), 0x26, bytes([0xFF if len(a) < 2 or a[1] == "all" else int(a[1])])); slots()
     elif c == "channels": channels()
+    elif c == "latency":                          # low latency 0 off / 1 on (fw 0x0051+), no arg: read
+        st, d = cmd(open_dev(), 0x4A, bytes([int(a[1]) if len(a) > 1 else 0xFF]))
+        if st: sys.exit("refused (0 or 1; firmware 0x0051+)")
+        print(f"low latency {'on' if d[0] else 'off'}  radios:", " ".join("-" if v == 0xFF else str(v) for v in d[1:11]))
+    elif c == "home":
+        h = open_dev(); want = int(a[1], 0) if len(a) > 1 else 0
+        st, d = cmd(h, 0x36, struct.pack("<H", want))
+        if st: sys.exit("refused: a home needs at least 4 channels (5 before firmware 0x003A, 8 before 0x0030)" if st == 2 else "this dongle firmware has no home channels (cmd 0x36)")
+        if want:                                  # taken at the next cycle start: the reply still has the old mask
+            time.sleep(0.05); st, d = cmd(h, 0x36, struct.pack("<H", 0))
+        home, mask = struct.unpack_from("<2H", d)
+        print(f"home 0x{home:04X}, mask in use 0x{mask:04X}, keeps {d[4]} on (down to {d[5]} for a clearly bad one)")
     elif c == "codec":
         h = open_dev(); slot = int(a[1]) if len(a) > 1 else 0
         a0, b0, _ = struct.unpack_from("<3I", cmd(h, 0x28, bytes([slot]))[1]); time.sleep(3)
@@ -229,14 +398,15 @@ def main():
     elif c == "echo": print(cmd(open_dev(), 0x03, " ".join(a[1:]).encode()[:61])[1].rstrip(b"\0"))
     elif c == "reset": cmd(open_dev(), 0x12)
     elif c == "crash-clear": cmd(open_dev(), 0x14)
-    elif c == "crash-test": cmd(open_dev(), 0x13, bytes([int(a[1])]))
-    elif c == "dfu": cmd(open_dev(), 0x10); print("drive:", wait_drive())
+    elif c == "crash-test": cmd(open_dev(prefix="Doorman Dongle"), 0x13, bytes([int(a[1])]))
+    elif c == "dfu": cmd(open_dev(prefix="Doorman Dongle"), 0x10); print("drive:", wait_drive())
     elif c == "bootinfo":
         d = wait_drive(3)
         print(open(os.path.join(d, "INFO_UF2.TXT")).read() if d else "no UF2 drive mounted")
     elif c == "flash": flash(a[1])
     elif c == "scan": scan()
     elif c == "bank-update": bank_update(a[1] if len(a) > 1 else BUILD)
+    elif c == "repeater": repeater(a[1:])
     else: print(__doc__)
 
 if __name__ == "__main__":

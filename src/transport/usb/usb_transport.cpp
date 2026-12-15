@@ -1,6 +1,7 @@
 #include <cstdarg>
 #include <array>
 #include "usb_transport.hpp"
+#include "hid_list.hpp"
 
 #include <mutex>
 #include "device_config.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -34,12 +36,15 @@ void UsbTransport::Log(LogLevel level, const char* format, ...) {
   if (n > 0) std::vsnprintf(line.data(), line.size() + 1, format, again);
   va_end(again);
   while (!line.empty() && line.back() == '\n') line.pop_back();
-  sink_->OnTransportLog(level, line);
+  // Through the decoding thread: the sink takes the session's lock, which tracking holds while it
+  // works, and the reader must never wait on it. Lines stay in order with the data around them.
+  decoder_.Call([level, line = std::move(line)](IInputSink* sink) { sink->OnTransportLog(level, line); });
 }
 namespace {
 
 // No wireless data for this long: a new radio epoch (the receiver may have missed the off notification).
 constexpr double kRadioGap = 1.0;  // s
+constexpr double kSilentReopen = 5.0;  // s: a silent receiver with a device is reopened after this
 // How long a receiver that doesn't say which device it has is asked again, and how often.
 constexpr double kDeviceCheck = 3.0, kDeviceRecheck = 0.25;  // s
 
@@ -94,6 +99,7 @@ void ReportDecoder::AddEndpoint(const EndpointInfo& e) {
     dev = std::make_shared<DeviceState>();
     dev->id = e.serial;
   }
+  if (e.vid == 0x6767) dev->clock.SetMinimumWindow(true);   // a Doorman Dongle's slot
   if (e.gyroRange >= 0) dev->gyroRange = e.gyroRange;
   if (e.accelRange >= 0) dev->accelRange = e.accelRange;
   Ep ep;
@@ -112,7 +118,9 @@ void ReportDecoder::AddEndpoint(const EndpointInfo& e) {
   if (e.kind != EndpointKind::Buttons && (fresh || alone || !e.configJson.empty())) sink_->OnDeviceAttached(e.serial, e.configJson);
 }
 
-void ReportDecoder::ResetWireless(Ep& ep) {
+void ReportDecoder::ResetWireless(Ep& ep, bool sameDevice) {
+  const int optical = ep.wireless ? ep.wireless->KnownOpticalSub() : 0xff;
+  const int controller = ep.wireless ? ep.wireless->KnownControllerSub() : 0xff;
   if (ep.connected) sink_->OnDeviceDetached(ep.info.serial);
   auto dev = std::make_shared<DeviceState>();
   dev->id = ep.info.serial;
@@ -121,6 +129,7 @@ void ReportDecoder::ResetWireless(Ep& ep) {
   devices_[ep.info.serial] = dev;
   ep.wireless = std::make_unique<WirelessReportParser>(dev, sink_);
   if (ep.versioning) ep.wireless->SetPendingVersionRequest();
+  if (sameDevice) ep.wireless->SeedSubProtocols(optical, controller);
   ep.connected = false;
   ep.lastWirelessReport = 0;
   ++ep.generation;
@@ -140,7 +149,7 @@ void ReportDecoder::OnReport(double hostTime, uint16_t epId, bool last, const ui
     if (data[0] != 0x23 && data[0] != 0x24) return;
     // Some receivers miss the off notification. A radio data gap is an epoch
     // boundary: discard protocol substate, IMU dedup timestamps and clock fit.
-    if (ep.lastWirelessReport && hostTime - ep.lastWirelessReport > kRadioGap) ResetWireless(ep);
+    if (ep.lastWirelessReport && hostTime - ep.lastWirelessReport > kRadioGap) ResetWireless(ep, true);
     if (!ep.connected) {
       sink_->OnDeviceAttached(ep.info.serial, ep.info.configJson);
       ep.connected = true;
@@ -157,6 +166,7 @@ UsbTransport::UsbTransport(IInputSink* sink, UsbTransportOptions opts)
   if (opts_.steamLighthouseConfigDir.empty()) {
     opts_.steamLighthouseConfigDir = platform::SteamConfigDirectory();
   }
+  if (!opts_.radioImageDir.empty()) SetRadioImageDirectory(opts_.radioImageDir);
 }
 
 UsbTransport::~UsbTransport() { Stop(); }
@@ -267,18 +277,19 @@ bool UsbTransport::RequestProtocolVersion(hid_device_* dev, int version) {
   return hid_send_feature_report(dev, req, sizeof req) >= 0;
 }
 
-UsbTransport::OpenResult UsbTransport::OpenEndpoint(const hid_device_info* d, Open* out) {
+UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open* out) {
+  const HidEntry* d = &entry;
   // One open at a time: hidapi's hid_open_path resets and sets a process-wide error string,
   // which parallel opens would free twice. The config read after it stays parallel.
   static std::mutex openMutex;
   hid_device* h = nullptr;
   {
     std::lock_guard openLock(openMutex);
-    h = hid_open_path(d->path);
+    h = hid_open_path(d->path.c_str());
   }
   if (!h) {
     std::lock_guard lock(pathsMutex_);
-    if (failedPaths_.insert(d->path).second) Log(LogLevel::Warn, "cannot open %s\n", d->path);
+    if (failedPaths_.insert(d->path).second) Log(LogLevel::Warn, "cannot open %s\n", d->path.c_str());
     return OpenResult::Failed;
   }
   {
@@ -287,16 +298,17 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const hid_device_info* d, Op
   }
   hid_set_nonblocking(h, 1);
   EndpointKind kind{};
-  Classify(d->product_id, d->interface_number, kind);
+  Classify(d->pid, d->iface, kind);
   Open& o = *out;
   o = Open{};
   o.dev = h;
   o.path = d->path;
-  o.info.vid = d->vendor_id;
-  o.info.pid = d->product_id;
-  o.info.iface = uint8_t(d->interface_number);
+  o.port = d->port;
+  o.info.vid = d->vid;
+  o.info.pid = d->pid;
+  o.info.iface = uint8_t(d->iface);
   o.info.kind = kind;
-  o.info.serial = Narrow(d->serial_number);
+  o.info.serial = Narrow(d->serial.c_str());
   const double t0 = HostNow();
   DeviceInfo di;
   // Short query: a receiver without a device keeps answering "nothing yet".
@@ -327,25 +339,84 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const hid_device_info* d, Op
 void UsbTransport::Enumerate(bool startup) {
   static const bool ohOnly = getenv("LH_DOORMAN_ONLY") != nullptr;  // only the Doorman Dongle (testing)
   if (ohOnly) return;
-  hid_device_info* list = hid_enumerate(kValveVid, 0);
+  const std::vector<HidEntry> list = ListHid(kValveVid);
   std::set<std::string> present;
-  std::vector<hid_device_info*> fresh;
-  for (hid_device_info* d = list; d && !stop_; d = d->next) {
+  std::vector<HidEntry> fresh;
+  for (const HidEntry& d : list) {
+    if (stop_) break;
     EndpointKind kind;
-    if (!Classify(d->product_id, d->interface_number, kind)) continue;
-    present.insert(d->path);
+    if (!Classify(d.pid, d.iface, kind)) continue;
+    present.insert(d.path);
     std::lock_guard lock(pathsMutex_);
-    if (!paths_.count(d->path)) fresh.push_back(d);
+    if (!paths_.count(d.path) && !busyPaths_.count(d.path)) fresh.push_back(d);
   }
   // Opened in parallel: each reads its device's config (~0.4 s, wireless ~0.5 s), and a
-  // host only accepts devices for a few seconds after Init (Monado: 3 s).
+  // host only accepts devices for a few seconds after Init (Monado: 3 s). Each on its own
+  // thread, waited for up to the deadline; the state is shared, so a thread still stuck on its
+  // device when this returns finishes into lateOpens_ instead.
+  struct Batch {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Open> opened;
+    std::vector<OpenResult> results;
+    std::vector<char> done, late;
+    size_t remaining = 0;
+  };
+  auto batch = std::make_shared<Batch>();
+  batch->opened.resize(fresh.size());
+  batch->results.assign(fresh.size(), OpenResult::Failed);
+  batch->done.assign(fresh.size(), 0);
+  batch->late.assign(fresh.size(), 0);
+  batch->remaining = fresh.size();
+  for (size_t i = 0; i < fresh.size(); ++i) {
+    ++openWorkers_;
+    std::thread([this, batch, entry = fresh[i], i] {
+      Open o;
+      const OpenResult result = OpenEndpoint(entry, &o);
+      bool late = false;
+      {
+        std::lock_guard lock(batch->m);
+        batch->opened[i] = o;
+        batch->results[i] = result;
+        batch->done[i] = 1;
+        late = batch->late[i];
+        --batch->remaining;
+      }
+      batch->cv.notify_all();
+      if (late) {
+        {
+          std::lock_guard lock(pathsMutex_);
+          busyPaths_.erase(entry.path);
+        }
+        if (result == OpenResult::Failed) {
+          Log(LogLevel::Info, "%s answered, but couldn't be opened; trying again\n", Narrow(entry.serial.c_str()).c_str());
+        } else {
+          std::lock_guard lock(pendingMutex_);
+          lateOpens_.emplace_back(o, result);
+        }
+      }
+      --openWorkers_;
+    }).detach();
+  }
   std::vector<Open> opened(fresh.size());
   std::vector<OpenResult> results(fresh.size(), OpenResult::Failed);
   {
-    std::vector<std::thread> workers;
-    for (size_t i = 0; i < fresh.size(); ++i)
-      workers.emplace_back([&, i] { results[i] = OpenEndpoint(fresh[i], &opened[i]); });
-    for (auto& w : workers) w.join();
+    std::unique_lock lock(batch->m);
+    batch->cv.wait_for(lock, std::chrono::milliseconds(kOpenDeadlineMs), [&] { return batch->remaining == 0; });
+    for (size_t i = 0; i < fresh.size(); ++i) {
+      if (batch->done[i]) {
+        opened[i] = batch->opened[i];
+        results[i] = batch->results[i];
+        continue;
+      }
+      batch->late[i] = 1;   // its thread hands it over when it's done
+      {
+        std::lock_guard pathsLock(pathsMutex_);
+        busyPaths_.insert(fresh[i].path);
+      }
+      Log(LogLevel::Warn, "%s (%s) isn't answering; going on without it. If it stays that way, unplug it and plug it back in\n",
+          Narrow(fresh[i].serial.c_str()).c_str(), fresh[i].path.c_str());
+    }
   }
   // Every opened handle goes to a list Stop() closes, stopping or not.
   for (size_t i = 0; i < fresh.size(); ++i) {
@@ -370,7 +441,6 @@ void UsbTransport::Enumerate(bool startup) {
       havePending_ = true;
     }
   }
-  hid_free_enumeration(list);
   if (startup) return;
   // A receiver unplugged while it had no device: nothing reads it, so notice here.
   for (size_t i = 0; i < idle_.size();) {
@@ -386,6 +456,32 @@ void UsbTransport::Enumerate(bool startup) {
   }
 }
 
+void UsbTransport::TakeLateOpens() {
+  std::vector<std::pair<Open, OpenResult>> late;
+  {
+    std::lock_guard lock(pendingMutex_);
+    late.swap(lateOpens_);
+  }
+  for (auto& [o, result] : late) {
+    if (stop_) {
+      hid_close(o.dev);
+      continue;
+    }
+    {
+      std::lock_guard lock(pathsMutex_);
+      paths_.insert(o.path);
+    }
+    Log(LogLevel::Info, "%s: answering now (%s)\n", o.info.serial.c_str(), o.path.c_str());
+    if (result == OpenResult::Idle) {
+      idle_.push_back(o);
+    } else {
+      std::lock_guard lock(pendingMutex_);
+      pending_.push_back(o);
+      havePending_ = true;
+    }
+  }
+}
+
 void UsbTransport::SetCapture(const std::string& path) {
   std::lock_guard lock(captureMutex_);
   captureRequest_ = path;
@@ -394,15 +490,24 @@ void UsbTransport::SetCapture(const std::string& path) {
 
 bool UsbTransport::Start() {
   if (thread_.joinable() || !open_.empty()) return false;
-  decoder_ = ReportDecoder(sink_);  // no stale unwrap/protocol state after Stop/Start
+  decoder_.Reset();  // no stale unwrap/protocol state after Stop/Start
+  decoder_.Start();
   if (hid_init() != 0) return false;
   if (!opts_.capturePath.empty() && !capture_.Open(opts_.capturePath)) {
     Log(LogLevel::Error, "cannot open capture %s\n", opts_.capturePath.c_str());
     return false;
   }
+  capture_.SetRecent(opts_.recentCaptureDir, 60, 6);  // 5-6 minutes
   nextEp_ = 0;
   stop_ = false;
-  Enumerate(true);
+  {
+    // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
+    // processes' device-info requests at once wedge it, and the next HID read here then
+    // hangs until SteamVR aborts the driver. Its poll is short; it then sees vrserver and stops.
+    lh::platform::DongleQueryLock lock;
+    if (!lock.Acquire(std::chrono::seconds(3))) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
+    Enumerate(true);
+  }
   bool unopenable = false;
   {
     std::lock_guard lock(pathsMutex_);
@@ -490,15 +595,52 @@ void UsbTransport::RequestVersion(Open& o) {
   wirelessProtocol_ = 1;
   if (!o.versionRequestTime)
     Log(LogLevel::Debug, "%s: protocol versioning supported, requesting %d\n", o.info.serial.c_str(), wirelessProtocol_);
-  decoder_.SetVersionNegotiation(o.info.ep);
-  decoder_.Wireless(o.info.ep)->SetPendingVersionRequest();
+  decoder_.RequestVersion(o.info.ep);
   o.versionRequestTime = HostNow();  // retry even if the first HID write fails
   RequestProtocolVersion(o.dev, wirelessProtocol_);
 }
 
+void UsbTransport::WakeDarkDevice(Open& o, double now) {
+  constexpr double kFirst = 3.0, kMax = 60.0;  // s without light
+  if (!o.wantVersion || o.info.kind != EndpointKind::Wireless) return;
+  const auto w = decoder_.State(o.info.ep);
+  if (!w.wireless) return;
+  if (o.lightAt == 0) o.lightAt = o.imuAt = now;
+  if (w.lightPackets != o.lightPackets) {
+    o.lightPackets = w.lightPackets;
+    o.lightAt = now;
+    o.wakes = 0;
+  }
+  if (w.imuPackets != o.imuPackets) {
+    o.imuPackets = w.imuPackets;
+    o.imuAt = now;
+  }
+  if (o.versionRequestTime != 0 || w.protocolVersion == 2) return;   // a request is on its way
+  const double wait = std::min(kMax, kFirst * double(1u << std::min(o.wakes, 5)));
+  const double dark = now - o.lightAt;
+  if (dark < wait || now - o.imuAt > 0.5 || now - o.lastWake < wait) return;
+  // Taking turns: its protocol requested again, then its light mode cycled (the other mode, and
+  // back to the one it announced), in case the request alone doesn't bring the light back.
+  const int mode = w.opticalSub;
+  const bool cycle = (o.wakes & 1) && (mode == 0 || mode == 1);
+  Log(o.wakes == 0 ? LogLevel::Info : LogLevel::Debug, "%s: no light for %.0f s while its IMU keeps coming; %s\n",
+      o.info.serial.c_str(), dark, cycle ? "cycling its light mode" : "asking for its radio protocol again");
+  o.lastWake = now;
+  ++o.wakes;
+  if (!cycle) {
+    RequestVersion(o);
+    return;
+  }
+  std::lock_guard lock(hapticMutex_);
+  haptics_.push_back({o.info.serial, OpticalSubProtocolReport(1 - mode), now + 1.0, false, 1 - mode});
+  haptics_.push_back({o.info.serial, OpticalSubProtocolReport(mode), now + 1.0, false, mode});
+}
+
 void UsbTransport::SetReceiver(const Open& o, const std::string& connected) {
   std::lock_guard lock(receiversMutex_);
-  receivers_[o.receiver] = Receiver{o.receiver, connected, o.info.pid};
+  Receiver r{o.receiver, connected, o.info.pid};
+  r.port = o.port;
+  receivers_[o.receiver] = r;
 }
 
 void UsbTransport::DropReceiver(const std::string& serial) {
@@ -527,11 +669,33 @@ std::vector<UsbTransport::Receiver> UsbTransport::Receivers() const {
       r.rssiDongle = st.rssiDongle; r.rssiDevice = st.rssiDevice; r.devicesOnDongle = st.devicesOnDongle;
       r.paired = st.used;
       r.name = st.name; r.keepsName = st.haveName;
+      r.firmware = st.dongleFirmware; r.radio = st.radio; r.firmwareOld = st.dongleOld; r.radioOld = st.radioOld;
+      r.viaRepeaterPerSec = st.viaRepeaterPerSec; r.viaRepeaterPercent = st.viaRepeaterPercent;
+      r.lossAlonePercent = st.lossAlonePercent;
+      r.radioIncompatible = st.radioIncompatible;
+      r.update = RadioUpdateStateName(st.update);
+      r.updateProgress = st.updateProgress;
+      r.updateError = st.updateError;
+      r.diag = st.diag;
       slots.push_back(r);
     }
   }
   std::stable_sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return !a.paired && b.paired; });
   out.insert(out.end(), slots.begin(), slots.end());
+  return out;
+}
+
+std::vector<DoormanRepeaterStatus> UsbTransport::DoormanRepeaters() const {
+  std::vector<DoormanRepeaterStatus> out;
+  for (const auto& dongle : DoormanDongles()) {
+    auto rep = dongle->Repeater();
+    if (rep.role < 0) continue;
+    rep.serial = dongle->Serial();
+    out.push_back(std::move(rep));
+  }
+  for (auto& rep : out)   // each repeater's main, if it's plugged in here too
+    for (const auto& m : out)
+      if (rep.role == 1 && m.role == 0 && m.netBase == rep.mainBase) rep.mainSerial = m.serial;
   return out;
 }
 
@@ -565,11 +729,24 @@ void UsbTransport::ScanDoorman() {
 void UsbTransport::PumpDoorman(double now) {
   std::optional<std::vector<DoormanDongleFound>> found;
   std::vector<std::shared_ptr<DoormanDongle>> dongles;
+  std::map<std::string, double> holds;
   {
     std::lock_guard lock(doormanMutex_);
     found.swap(doormanFound_);
     dongles = doorman_;
+    holds.swap(doormanHoldReq_);
   }
+  for (const auto& [serial, seconds] : holds) {
+    if (seconds <= 0) { doormanHeld_.erase(serial); Log(LogLevel::Info, "Doorman Dongle %s: taken back\n", serial.c_str()); continue; }
+    doormanHeld_[serial] = now + std::min(seconds, 600.0);
+    for (const auto& dongle : dongles)   // also one still being opened: its open handles go too
+      if (dongle->Serial() == serial) dongle->Close();
+    Log(LogLevel::Info, "Doorman Dongle %s: let go of for another program (up to %.0f s)\n", serial.c_str(), std::min(seconds, 600.0));
+  }
+  std::erase_if(doormanHeld_, [&](const auto& h) { return now >= h.second; });
+  const auto held = [&](const std::string& serial) { return doormanHeld_.count(serial) != 0; };
+  for (const auto& dongle : dongles)
+    if (held(dongle->Serial()) && dongle->IsOpen()) dongle->Close();
   if (found) {
     for (const auto& f : *found) {
       auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return d->Serial() == f.serial; });
@@ -577,6 +754,7 @@ void UsbTransport::PumpDoorman(double now) {
         auto dongle = std::make_shared<DoormanDongle>(
             f.serial, sink_, &decoder_, &capture_, &nextEp_, opts_.steamLighthouseConfigDir,
             [this](LogLevel level, const std::string& text) { Log(level, "%s\n", text.c_str()); }, &doormanCarriers_);
+        dongle->SetAutoRadioUpdate(opts_.autoRadioUpdate);
         const auto bySerial = [](const auto& a, const auto& b) { return a->Serial() < b->Serial(); };
         dongles.insert(std::upper_bound(dongles.begin(), dongles.end(), dongle, bySerial), dongle);
         std::lock_guard lock(doormanMutex_);
@@ -584,11 +762,90 @@ void UsbTransport::PumpDoorman(double now) {
         it = std::find(dongles.begin(), dongles.end(), dongle);
       }
       DoormanDongle& dongle = **it;
-      if (!dongle.IsOpen()) dongle.Open(f, now);
+      if (!dongle.IsOpen() && !held(f.serial)) dongle.Open(f, now);
     }
   }
+  PlanDoormanHomes(dongles, now);
   // No lock held: a device detaching here calls back into OnDeviceGone through the sink.
-  for (const auto& dongle : dongles) dongle->Pump(now);
+  for (const auto& dongle : dongles)
+    if (!held(dongle->Serial())) dongle->Pump(now);
+}
+
+void UsbTransport::HoldDoormanDongle(const std::string& serial, double seconds) {
+  std::lock_guard lock(doormanMutex_);
+  doormanHoldReq_[serial] = seconds;
+}
+
+void UsbTransport::SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) {
+  std::lock_guard lock(channelPolicyMutex_);
+  if (policy == channelPolicy_) return;
+  channelPolicy_ = policy;
+  channelPolicyDirty_ = true;
+}
+
+void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDongle>>& dongles, double now) {
+  {
+    std::lock_guard lock(channelPolicyMutex_);
+    if (channelPolicyDirty_) {
+      homePlanner_.SetPolicy(channelPolicy_);
+      channelPolicyDirty_ = false;
+    }
+  }
+  const DoormanChannelPolicy& policy = homePlanner_.Policy();
+  // An idle dongle (no devices connected) sends nothing but join beacons (outside every home),
+  // so it doesn't claim a slice of the multi-dongle split; it still obeys its own user policy so
+  // configured blacklists/whitelists take effect immediately when the first device joins.
+  auto idleHomeFor = [&](const std::string& serial) -> uint16_t {
+    const auto it = policy.dongles.find(serial);
+    if (it != policy.dongles.end()) {
+      if (it->second.mode == DoormanChannelPolicy::Mode::Whitelist && DoormanPopcount(it->second.mask) >= homePlanner_.MinHome())
+        return it->second.mask;
+      if (it->second.mode == DoormanChannelPolicy::Mode::Blacklist) {
+        const uint16_t m = uint16_t(0xFFFFu & ~it->second.mask);
+        if (DoormanPopcount(m) >= homePlanner_.MinHome()) return m;
+      }
+    }
+    const uint16_t g = uint16_t(0xFFFFu & ~policy.globalBlacklist);
+    return DoormanPopcount(g) >= homePlanner_.MinHome() ? g : uint16_t(0xFFFF);
+  };
+  std::vector<DoormanDongle*> open;   // in serial order (doorman_ is kept sorted): the same split every time
+  std::vector<std::string> serials;
+  for (const auto& d : dongles) {
+    if (!d->IsOpen()) continue;
+    if (d->Repeater().role != 1) d->SetHopTuning(policy.tuning);
+    if (d->Connected().empty()) {
+      d->SetHome(idleHomeFor(d->Serial()));
+      d->WatchChannels(false);
+      continue;
+    }
+    open.push_back(d.get());
+    serials.push_back(d->Serial());
+  }
+  for (DoormanDongle* d : open) {
+    // Poll cmd 0x27 for single dongles too so 30 s logs record active masks and per-channel loss.
+    d->WatchChannels(true);
+    DoormanDongle::ChannelReport report;
+    if (d->TakeChannels(&report)) homePlanner_.Observe(d->Serial(), report.mask, report.loss, now);
+  }
+  const std::vector<uint16_t> homes = homePlanner_.Homes(serials, now);
+  if (!homePlanner_.Change().empty()) Log(LogLevel::Info, "Doorman channels: %s\n", homePlanner_.Change().c_str());
+  for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i]);
+  if (int(open.size()) != homesPlannedFor_) {
+    homesPlannedFor_ = int(open.size());
+    if (open.size() > size_t(homePlanner_.HomesMax()))
+      Log(LogLevel::Warn, "%d Doorman Dongles: more than %d share radio channels, expect more lost packets\n",
+          int(open.size()), homePlanner_.HomesMax());
+    else if (open.size() > 1)
+      Log(LogLevel::Info, "%d Doorman Dongles: radio channels split between them\n", int(open.size()));
+  }
+  for (size_t i = 0; i < open.size(); ++i) {
+    int channels = 0;
+    for (int k = 0; k < 16; ++k) channels += (homes[i] >> k) & 1;
+    const int fw = open[i]->Firmware();
+    if (fw && !open[i]->TakesHome(channels) && homesOld_.insert(open[i]->Serial()).second)
+      Log(LogLevel::Warn, "Doorman Dongle %s: its firmware can't take its share of the channels; update it in the openhouse installer\n",
+          open[i]->Serial().c_str());
+  }
 }
 
 bool UsbTransport::SetReceiverName(const std::string& receiver, const std::string& name) {
@@ -602,6 +859,17 @@ bool UsbTransport::SetReceiverName(const std::string& receiver, const std::strin
   return false;
 }
 
+bool UsbTransport::StartRadioUpdate(const std::string& receiver) {
+  for (const auto& dongle : DoormanDongles()) {
+    const std::string& serial = dongle->Serial();
+    if (receiver.size() < serial.size() + 2 || receiver.compare(0, serial.size(), serial) != 0 || receiver[serial.size()] != '/') continue;
+    const std::string n = receiver.substr(serial.size() + 1);
+    if (n.empty() || n.size() > 2 || !std::all_of(n.begin(), n.end(), [](char c) { return c >= '0' && c <= '9'; })) continue;
+    return dongle->StartRadioUpdate(std::stoi(n));
+  }
+  return false;
+}
+
 bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
   for (const auto& dongle : DoormanDongles()) {   // the dongle ("OHDG-...") or one of its slots ("OHDG-.../3")
     const std::string& serial = dongle->Serial();
@@ -609,6 +877,7 @@ bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
     const std::string rest = receiver.substr(serial.size());
     const bool slotted = rest.size() == 2 && rest[0] == '/' && rest[1] >= '0' && rest[1] < '0' + DoormanDongle::kSlots;
     if (!rest.empty() && !slotted) continue;   // another dongle whose serial starts with this one's
+    if (dongle->Repeater().role == 1) return false;   // a repeater has no devices of its own
     return dongle->Pair(milliseconds, slotted ? rest[1] - '0' : -1);
   }
   {
@@ -753,6 +1022,7 @@ void UsbTransport::ProbeMain() {
   };
   while (!stop_) {
     ScanDoorman();   // Doorman Dongles: listed here, opened by the reader thread (also with LH_DOORMAN_ONLY)
+    TakeLateOpens();
     Enumerate(false);
     for (size_t i = 0; i < idle_.size() && !stop_;) {
       serve();
@@ -786,6 +1056,19 @@ void UsbTransport::Stop() {
   stop_ = true;
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
+  decoder_.Stop();   // what the reader queued is decoded; from here sink calls run inline
+  // Opens still stuck on a device: a while for them to give up (each HID call does, in the end).
+  for (int i = 0; i < 100 && openWorkers_ > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (openWorkers_ > 0) Log(LogLevel::Warn, "%d device(s) still not answering at shutdown\n", int(openWorkers_));
+  {
+    std::lock_guard lock(pendingMutex_);
+    for (auto& [o, result] : lateOpens_) hid_close(o.dev);
+    lateOpens_.clear();
+  }
+  {
+    std::lock_guard lock(pathsMutex_);
+    busyPaths_.clear();
+  }
   for (auto& o : idle_) hid_close(o.dev);
   idle_.clear();
   for (auto& o : pending_) hid_close(o.dev);
@@ -810,6 +1093,50 @@ void UsbTransport::Stop() {
     for (const auto& dongle : dongles) dongle->Close();   // no lock held: detaching calls OnDeviceGone
   }
   capture_.Close();
+}
+
+void UsbTransport::TrackHealth(double passStart) {
+  if (lastPass_ > 0) minutePause_ = std::max(minutePause_, passStart - lastPass_);
+  lastPass_ = passStart;
+  if (healthFrom_ == 0) { healthFrom_ = passStart; hostSampler_.Sample(); return; }
+  if (passStart - healthFrom_ < 60) return;
+  const DecodeQueue::Stats d = decoder_.TakeStats();
+  Health h;
+  h.seconds = passStart - healthFrom_;
+  h.longestPauseMs = minutePause_ * 1000;
+  h.fullReads = minuteFullReads_;
+  h.decodeLagMs = d.maxLag * 1000;
+  h.decodeBusyPercent = 100 * d.busy / h.seconds;
+  h.queueMax = d.maxDepth;
+  h.dropped = d.dropped;
+  h.stale = d.stale;
+  h.load = hostSampler_.Sample();
+  healthFrom_ = passStart;
+  minutePause_ = 0;
+  minuteFullReads_ = 0;
+  // Worth a warning: the reader stood still long enough for a receiver's buffer to overflow, or
+  // reports were lost here.
+  const bool bad = h.longestPauseMs > 100 || h.dropped || h.stale;
+  Log(bad ? LogLevel::Warn : LogLevel::Info,
+      "USB (%.0f s): reader paused up to %.0f ms, %llu full reads; decoding up to %.0f ms behind, queue up to %zu, "
+      "busy %.0f %%%s; host: %s\n",
+      h.seconds, h.longestPauseMs, (unsigned long long)h.fullReads, h.decodeLagMs, h.queueMax, h.decodeBusyPercent,
+      h.dropped || h.stale ? (", " + std::to_string(h.dropped + h.stale) + " reports lost").c_str() : "",
+      host::Format(h.load).c_str());
+  std::lock_guard lock(healthMutex_);
+  lastMinute_ = h;
+  if (worstMinute_.seconds == 0 || std::max(h.longestPauseMs, h.decodeLagMs) > std::max(worstMinute_.longestPauseMs, worstMinute_.decodeLagMs))
+    worstMinute_ = h;
+}
+
+UsbTransport::Health UsbTransport::LastMinute() const {
+  std::lock_guard lock(healthMutex_);
+  return lastMinute_;
+}
+
+UsbTransport::Health UsbTransport::WorstMinute() const {
+  std::lock_guard lock(healthMutex_);
+  return worstMinute_;
 }
 
 std::vector<EndpointInfo> UsbTransport::Endpoints() const {
@@ -847,8 +1174,10 @@ void UsbTransport::Run() {
   // per pass; sleep 1 ms if a pass took < 0.5 ms.
   struct Rep { unsigned char buf[64]; int n; double t; };
   Rep reps[10];
+  healthFrom_ = lastPass_ = 0;
   while (!stop_) {
     const double passStart = HostNow();
+    TrackHealth(passStart);
     if (havePending_) {
       std::vector<Open> ready;
       {
@@ -936,7 +1265,7 @@ void UsbTransport::Run() {
           }
         }
       }
-      if (opts_.onCommandResult) opts_.onCommandResult(result);
+      if (opts_.onCommandResult) decoder_.Call([cb = opts_.onCommandResult, result](IInputSink*) { cb(result); });   // takes the session's lock
       else if (std::string(result.status) != "written")
         Log(LogLevel::Debug, "%s: %s %s (%d bytes)\n", command.serial.c_str(), command.powerOff ? "power-off" : command.opticalMode >= 0 ? "light mode" : "haptic", result.status, result.bytes);
     }
@@ -947,7 +1276,7 @@ void UsbTransport::Run() {
         // Pairing takes the receiver from its device: report it gone now, as the endpoint
         // is closed below in this pass and nothing would say so later.
         o.disconnected = true;
-        sink_->OnDeviceDetached(o.info.serial);
+        decoder_.Call([serial = o.info.serial](IInputSink* sink) { sink->OnDeviceDetached(serial); });
       }
       if (!o.disconnected) TakeRadioCommands(o);
     }
@@ -955,10 +1284,11 @@ void UsbTransport::Run() {
       if (o.disconnected) continue;
       // Re-request the wireless protocol if no transition packet arrived (0x3cca50 retry).
       if (o.versionRequestTime != 0) {
-        auto* w = decoder_.Wireless(o.info.ep);
-        if (w && w->ProtocolVersion() != 2) o.versionRequestTime = 0;
+        const auto w = decoder_.State(o.info.ep);
+        if (w.wireless && w.protocolVersion != 2) o.versionRequestTime = 0;
         else if (passStart - o.versionRequestTime > 0.5) RequestVersion(o);
       }
+      WakeDarkDevice(o, passStart);
       int count = 0;
       for (; count < 10; count++) {
         reps[count].n = hid_read(o.dev, reps[count].buf, sizeof reps[count].buf);
@@ -969,6 +1299,7 @@ void UsbTransport::Run() {
         }
         o.rxBytes += uint64_t(reps[count].n); o.rxReports++;
       }
+      if (count == 10) ++minuteFullReads_;
       if (passStart - o.rateT >= 1.0) {          // receiver link stats (Receivers())
         const double dt = o.rateT > 0 ? passStart - o.rateT : 0;
         if (dt > 0) {
@@ -1045,13 +1376,41 @@ void UsbTransport::Run() {
         }
         capture_.WriteReport(reps[i].t, o.info.ep, last, reps[i].buf, size_t(reps[i].n));
         decoder_.OnReport(reps[i].t, o.info.ep, last, reps[i].buf, size_t(reps[i].n));
-        if (o.info.kind == EndpointKind::Wireless && decoder_.WirelessGeneration(o.info.ep) != o.generation) {
-          o.generation = decoder_.WirelessGeneration(o.info.ep);
+      }
+      // The decoding thread's view, as of its last batch: a new radio epoch shows up a pass or so late.
+      if (o.info.kind == EndpointKind::Wireless && !o.disconnected) {
+        const uint64_t generation = decoder_.State(o.info.ep).generation;
+        if (generation > o.generation) {
+          o.generation = generation;
           Log(LogLevel::Info, "%s: radio epoch changed; resetting protocol and timestamp state\n", o.info.serial.c_str());
           if (o.wantVersion) RequestVersion(o);
+          o.lightAt = o.imuAt = passStart;   // a new parser: its counts start over
+          o.lightPackets = o.imuPackets = 0;
+          o.wakes = 0;
         }
       }
-      if (o.disconnected) sink_->OnDeviceDetached(o.info.serial);
+      // A receiver whose device went silent (a USB stall on a headset's hub left Index controllers
+      // dead until a dongle reset, #211): keepalive it as stock does, then reopen it as one with no device.
+      // Bluetooth-mode receivers get no Valve data by design; closing one would forget it for set_radio_mode_valve.
+      bool liveElsewhere = false;
+      if (!o.disconnected && !o.bluetooth && o.lastData > 0 &&
+          passStart - o.lastData > kRadioGap) {
+        if (passStart - o.lastData > kSilentReopen) {
+          Log(LogLevel::Info, "%s: no data for %.1fs; reopening receiver %s\n", o.info.serial.c_str(), passStart - o.lastData, o.receiver.c_str());
+          o.disconnected = true;
+          // Handed over (USB cable, another receiver or a Doorman Dongle): close this one but keep the device attached.
+          for (const auto& other : open_)
+            if (!other.disconnected && other.info.serial == o.info.serial) liveElsewhere = true;
+          for (const auto& dongle : DoormanDongles())
+            for (const auto& serial : dongle->Connected())
+              if (serial == o.info.serial) liveElsewhere = true;
+        } else if (passStart - o.lastKeepalive >= 1.0) {
+          KeepAlive(o);
+          o.lastKeepalive = passStart;
+        }
+      }
+      if (o.disconnected && !liveElsewhere)
+        decoder_.Call([serial = o.info.serial](IInputSink* sink) { sink->OnDeviceDetached(serial); });
     }
     PumpDoorman(HostNow());
     // Unplugged: close it and forget its path, so the probe thread reopens it when it

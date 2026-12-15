@@ -236,10 +236,19 @@ bool HandSkeleton::Load(const std::string& path, bool left, std::string* error) 
   }
 }
 
+// The stock logic counts any non-zero stick X/Y as the thumb on it, so a drifting stick
+// holds the thumb down; past a deadzone only (SetStickDeadzone), it lifts as it should.
+bool HandSkeleton::ThumbOnStick(const ControllerInput& in, float deadzone) {
+  if (in.thumbstickTouch || in.thumbstickClick) return true;
+  if (!(deadzone > 0)) return in.thumbstickX != 0 || in.thumbstickY != 0;
+  const double r = std::hypot(in.thumbstickX, in.thumbstickY);
+  return std::isfinite(r) && r > deadzone;
+}
+
 // 0x27fd10: which thumb pose, from the buttons the thumb is on. OpenVR button ids
 // as the stock logic tests them: B = ApplicationMenu (1), A = Grip (2), System (0),
 // trackpad = Axis0 (32), thumbstick = Axis3 (35). 0 none, 1 touched, 2 pressed.
-int HandSkeleton::ThumbState(const ControllerInput& in) {
+int HandSkeleton::ThumbState(const ControllerInput& in) const {
   auto level = [](bool touch, bool press) { return press ? 2 : touch ? 1 : 0; };
   const int b = level(in.bTouch, in.bClick), a = level(in.aTouch, in.aClick);
   const int system = level(in.systemTouch, in.systemClick);
@@ -247,7 +256,7 @@ int HandSkeleton::ThumbState(const ControllerInput& in) {
   if (b == 2) return 4;
   if (a == 2) return 3;
   if (in.trackpadTouch) return 0;
-  if (!in.thumbstickTouch && !in.thumbstickClick && in.thumbstickX == 0 && in.thumbstickY == 0) {
+  if (!ThumbOnStick(in, stickDeadzone_)) {
     if (a == 1 && b == 1) return 2;
     if (system == 2) return 6;
     return system == 1 ? 7 : 8;
@@ -301,11 +310,12 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   bool target = true;
   float tx = 0, ty = 0;
   // A deflected stick has the thumb on it too, as in ThumbState: a stick whose touch sensor
-  // fails still moves the thumb.
-  if (in.thumbstickTouch || in.thumbstickClick || in.thumbstickX != 0 || in.thumbstickY != 0) {
-    tx = Remap(-side * float(in.thumbstickX), -1, 1, 0.2f, 1.f); ty = float(in.thumbstickY);
+  // fails still moves the thumb (past the deadzone, if one is set).
+  if (ThumbOnStick(in, stickDeadzone_)) {
+    // Pushed left, the thumb goes left (the clips' x runs the other way to the stick's, as for the pad below).
+    tx = Remap(side * float(in.thumbstickX), -1, 1, 0.2f, 1.f); ty = float(in.thumbstickY);
   } else if (in.trackpadTouch) {
-    tx = Remap(-side * float(in.trackpadX), -1, 1, -0.2f, 0.2f); ty = float(in.trackpadY);
+    tx = Remap(side * float(in.trackpadX), -1, 1, -0.2f, 0.2f); ty = float(in.trackpadY);
   } else if (in.aTouch || in.bTouch || in.aClick || in.bClick) {
     tx = -1; ty = 0;
   } else {
@@ -323,9 +333,9 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   // WithController thumb state machine, cross-faded in 0.2 s. Stock takes 0.9 s back to rest
   // (nothing touched): the thumb looked slow to lift off the buttons.
   const int state = ThumbState(in);
-  s.padX = -side * float(std::isfinite(in.trackpadX) ? in.trackpadX : 0);
+  s.padX = side * float(std::isfinite(in.trackpadX) ? in.trackpadX : 0);
   s.padY = float(std::isfinite(in.trackpadY) ? in.trackpadY : 0);
-  s.stickX = -side * float(std::isfinite(in.thumbstickX) ? in.thumbstickX : 0);
+  s.stickX = side * float(std::isfinite(in.thumbstickX) ? in.thumbstickX : 0);
   s.stickY = float(std::isfinite(in.thumbstickY) ? in.thumbstickY : 0);
   if (state != s.thumbState) {
     s.thumbFrom = ThumbPose(s, true);  // where the thumb is now, mid-fade or not

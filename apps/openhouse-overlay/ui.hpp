@@ -9,6 +9,8 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base_channels.hpp"
 #include "log_view.hpp"
@@ -21,9 +23,10 @@ namespace openhouse::overlay {
 class Ui {
  public:
   explicit Ui(int port);
-  // k: the pixel font at 13 * k px (sharp only at whole multiples), sizes to match.
-  static void SetUpImGui(int k);
+  // k: the pixel font at 13 * k px (sharp at whole multiples), sizes to match.
+  static void SetUpImGui(float k);
   void SetLogo(uint64_t texture) { logo_ = texture; }  // an ImTextureID (GL texture)
+  void SetScaleDrawer(std::function<void()> drawer) { drawScale_ = std::move(drawer); }
   void SetInVR(bool inVR) { inVR_ = inVR; }
   void SetNameKeyboard(std::function<bool(const char*, uint64_t)> keyboard) { nameKeyboard_ = std::move(keyboard); }
   void CommitTrackerName(std::string_view name, uint64_t edit);
@@ -32,6 +35,12 @@ class Ui {
   void Poll(double now);                // telemetry, replies
   void Draw(float width, float height);  // one frame, inside ImGui::NewFrame/Render
   bool QuitRequested() const { return quit_; }
+  // Repeaters with low signal that aren't helping for 5 s ("X and Y have low signal, bring them closer"), once
+  // each per 10 min:
+  // the caller shows them (SteamVR notification, desktop notification).
+  std::vector<std::string> TakeAlerts() { return std::exchange(alerts_, {}); }
+  void CheckBaseWaking(const viewer::State& s);
+  bool baseWaking_ = false;
   void SaveSettings() const;
 
  private:
@@ -45,6 +54,26 @@ class Ui {
   void SetBaseChannel(BaseChannelChange change, bool automatic = false);
   void CancelBaseChannelChange(const std::string& error);
   void Dongles();
+  struct RepeaterView {
+    std::string key, name, main;   // key: short serial (or main/id); name "Pro Micro 1041EDCB"; main: its dongle's name
+    bool wired = false, weak = false, notAnswering = false, useless = false, relaying = false;
+    int state = -1, hearsMain = 0, heard = 0;
+    double answersPerSec = 0, answeredShare = -1;   // share of the main's asks it answers, -1 too few to say
+  };
+  std::vector<RepeaterView> Repeaters(const viewer::State& s) const;
+  void RepeaterLine(const RepeaterView& v);
+  void CheckRepeaters(const viewer::State& s);
+  std::map<std::string, double> weakSince_, weakTold_;
+  // Interference at a dongle: strong signal both ways, high loss (per dongle: loss averaged over ~30 s)
+  void CheckInterference(const viewer::State& s);
+  std::map<std::string, double> lossAvg_, lossSeen_;
+  // A NekoVR receiver's radios, by dongle serial: its hub and the radio's number (port), looked up every few seconds.
+  std::map<std::string, std::pair<std::string, int>> hubs_;
+  double hubsT_ = -100;
+  void ReceiverCard(const std::string& hub, const std::vector<std::string>& radios,
+                    const std::map<std::string, std::vector<const viewer::Receiver*>>& doorman);
+  double interferenceTold_ = -1e9, interferenceT_ = -1;
+  std::vector<std::string> alerts_;
   void Map();
   void SettingsPage();
   void Debug();
@@ -52,6 +81,7 @@ class Ui {
   void StatusBar();
   void UpdateCard();
   void ReplacedBanner();
+  void FirmwareCard();
   void NoticePopups();
   bool confirm_ = false, offered_ = false, uninstall_ = false;  // uninstall_: the confirmation is for uninstalling
   void FloorCalibration();  // the Room map page's "put your controllers down" countdown
@@ -59,6 +89,9 @@ class Ui {
 
   // A command to the driver; `what` is what the status bar says about it.
   void Send(const std::string& json, const std::string& what);
+  void BaseManagementBar();
+  void BasePowerSummary(const std::function<std::string(const std::string&)>& next);
+  void BasePowerControls(const viewer::Base& base);
   void Toast(const std::string& text, bool error = false);
 
   viewer::TelemetryClient client_;
@@ -96,6 +129,7 @@ class Ui {
   bool toastError_ = false;
   double toastUntil_ = 0, now_ = 0;
   uint64_t logo_ = 0;
+  std::function<void()> drawScale_;
   bool inVR_ = false, quit_ = false;
 };
 

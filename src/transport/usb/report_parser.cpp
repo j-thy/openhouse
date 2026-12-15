@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "report_parser.hpp"
 
 #include <algorithm>
@@ -34,6 +36,15 @@ T Rd(const uint8_t* p) {
 
 // ---------------------------------------------------------------- IMU
 
+
+namespace {
+// LH_CLOCK_TRACE=file (measuring): each IMU report's host arrival and its newest sample's device time.
+void ClockTrace(const std::string& who, double hostTime, double deviceTime) {
+  static std::FILE* f = [] { const char* p = std::getenv("LH_CLOCK_TRACE"); return p ? std::fopen(p, "w") : nullptr; }();
+  if (f) std::fprintf(f, "%s %.6f %.6f\n", who.c_str(), hostTime, deviceTime);
+}
+}  // namespace
+
 bool ImuReportParser::Parse(double hostTime, const uint8_t* data, size_t len, bool lastInBatch) {
   if (len < 1) return false;
   if (data[0] != 0x20) return false;  // wireless (0x23/0x24...) handled elsewhere
@@ -52,6 +63,7 @@ bool ImuReportParser::Parse(double hostTime, const uint8_t* data, size_t len, bo
     // Original re-unwraps here; the value is identical since the reference only advanced.
     const int64_t t = dev_->ticks.Unwrap(Rd<uint32_t>(data + 1 + 17 * i + 12), 32);
     if (!imu_.IsNew(t)) continue;
+    if (k == 2) ClockTrace(dev_->id, hostTime, double(t) * kTick);
     if (k == 2 && lastInBatch) {
       dev_->clock.Update(hostTime - 0.0009, double(t) * kTick);
       sink_->OnClockOffset(dev_->id, dev_->clock.Offset());
@@ -223,10 +235,18 @@ bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks) {
         wv2_ = probe_[k];
         pkt_ = probed;
         ok = true;
+        if (sink_)
+          sink_->OnTransportLog(LogLevel::Info, dev_->id + ": radio protocol 1 found by probing (optical sub-protocol " +
+                                                    std::to_string(wv2_.opticalSub) + ", controller " +
+                                                    std::to_string(wv2_.controllerSub) + ")");
         break;
       }
     }
-  } else if (version_ == 1) ok = wv2_.Decode(pkt[0], pkt + 2, pkt[1], &pkt_);
+    if (ok && version_ == 1) NoteSubProtocols(wv2_);
+  } else if (version_ == 1) {
+    ok = wv2_.Decode(pkt[0], pkt + 2, pkt[1], &pkt_);
+    if (ok) NoteSubProtocols(wv2_);
+  }
   else {
     // 0x3ccaf0: waiting for "len 3, 0xe2, version"
     if (pkt[1] == 3 && pkt[3] == 0xe2) {
@@ -240,7 +260,9 @@ bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks) {
     version_ = pkt_.newVersion;  // "device switched to report protocol %d" — rest of packet dropped
     return true;
   }
+  if (!pkt_.lh2.empty() || !pkt_.pulses.empty()) ++lightPackets_;
   if (pkt_.hasImu) {
+    ++imuPackets_;
     const int64_t t = dev_->ticks.Unwrap(pkt_.imuTs, 32);
     *imuTicks = t;
     if (imu_.IsNew(t)) imu_.Emit(pkt_.imuRaw, t);
@@ -293,6 +315,29 @@ bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks) {
   return true;
 }
 
+void WirelessReportParser::NoteSubProtocols(const Wv2Decoder& d) {
+  if (d.opticalSub == knownOptical_ && d.controllerSub == knownController_) return;
+  if (sink_ && (knownOptical_ != 0xff || knownController_ != 0xff))
+    sink_->OnTransportLog(LogLevel::Info, dev_->id + ": radio sub-protocols optical " + std::to_string(knownOptical_) +
+                                              " -> " + std::to_string(d.opticalSub) + ", controller " +
+                                              std::to_string(knownController_) + " -> " + std::to_string(d.controllerSub));
+  knownOptical_ = d.opticalSub;
+  knownController_ = d.controllerSub;
+}
+
+void WirelessReportParser::SeedSubProtocols(int opticalSub, int controllerSub) {
+  // Only what the device announced: an unknown (0xff) keeps the stock "wait for it".
+  if (opticalSub != 0xff) {
+    wv2_.opticalSub = opticalSub;
+    knownOptical_ = opticalSub;
+  }
+  if (controllerSub != 0xff) {
+    wv2_.controllerSub = controllerSub;
+    knownController_ = controllerSub;
+    for (auto& p : probe_) p.controllerSub = controllerSub;
+  }
+}
+
 bool WirelessReportParser::Parse(double hostTime, const uint8_t* data, size_t len, bool lastInBatch) {
   // 0x3d1920
   if (len < 1 || (data[0] != 0x23 && data[0] != 0x24)) return false;
@@ -313,6 +358,7 @@ bool WirelessReportParser::Parse(double hostTime, const uint8_t* data, size_t le
   }
   // Original syncs with the last decoded IMU timestamp (uninitialized if the packet had
   // no IMU); we only sync when one was present.
+  if (ticks != INT64_MIN) ClockTrace(dev_->id, hostTime, double(ticks) * kTick);
   if (sync && ticks != INT64_MIN) {
     dev_->clock.Update(hostTime - 0.0044, double(ticks) * kTick);  // 0x1a99c8
     sink_->OnClockOffset(dev_->id, dev_->clock.Offset());
@@ -326,6 +372,19 @@ bool ButtonsReportParser::Parse(double, const uint8_t* data, size_t len) {
   const double time = double(dev_->ticks.Last()) * kTick;  // no stamp of its own
   if (type == 0x0400) {
     if (len > 14) sink_->OnBattery(dev_->id, {time, data[14]});
+    return true;
+  }
+  // Mapped-input firmware (Shiftall FlipVR) sends its raw input record in type 0x0900: [3] its length, then the
+  // record from [4], laid out as on the radio (the device's input profile names the bits). The rest of the 64
+  // bytes is whatever was in its buffer. Read on hardware (LHR-03475E91), against its profile: stick [4]/[5],
+  // trigger [6], grip [7], A/B click 0x10/0x20 and stick touch 0x08 in [8], grip click 0x01 and stick click 0x02 in [9].
+  if (type == 0x0900) {
+    if (len < 4 || data[3] == 0 || size_t(data[3]) > len - 4) return true;
+    InputReport in;
+    in.time = time;
+    in.format = InputFormat::Raw;
+    in.raw.assign(data + 4, data + 4 + data[3]);
+    sink_->OnInput(dev_->id, in);
     return true;
   }
   // Index controllers report their state in type 0x0700 (~23 Hz), with the radio's 0xa1 record

@@ -17,6 +17,8 @@ bool RawAlignment::LoadText(const std::string& lighthousedb, std::string* error)
   reference_ = {};
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
   levelDecided_ = false; levelFix_.setIdentity();
+  trimDecided_ = false; trimDegrees_ = 0; trimTime_ = firstTime_ = -1;
+  trimTarget_.setIdentity(); trim_.setIdentity(); trimRoom_.clear();
   return reference_.ImportSteamDatabase(lighthousedb, error);
 }
 bool RawAlignment::Update(const SessionSnapshot& snapshot) {
@@ -42,13 +44,12 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     worldFromBase.linear() = Eigen::Quaterniond(p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]).normalized().toRotationMatrix();
     worldFromBase.translation() = Eigen::Vector3d(p.position.data());
     rawFromWorld_ = ref->worldFromBase * worldFromBase.inverse();
-    // The host frame is SteamVR's (lighthousedb.json): its yaw, origin and level, with
-    // the anchor exactly where SteamVR has it, whatever our room does inside (our own
-    // re-levelling cancels out here). Tools that align SteamVR's lighthouse frame to
-    // something else (motoc, Space Calibrator and the like) count on the anchor
-    // staying put: some start over when it turns a few degrees. Only a level that's
-    // grossly off (> 5 deg: a base moved since SteamVR last saw it) is corrected, once
-    // per session, about the anchor, and then held: never a frame that drifts.
+    // The host frame is SteamVR's (lighthousedb.json): its yaw and origin, with the anchor
+    // where SteamVR has it, whatever our room does inside (our own re-levelling cancels out
+    // here). Tools that align SteamVR's lighthouse frame to something else (motoc, Space
+    // Calibrator and the like) count on the anchor staying put: some start over when it
+    // turns a few degrees. A level that's grossly off (> 5 deg: a base moved since SteamVR
+    // last saw it) is corrected at once, about the anchor.
     if (!levelDecided_) {
       levelDecided_ = true;
       const Eigen::Vector3d upRaw = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
@@ -58,6 +59,47 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     const Eigen::Vector3d at = ref->worldFromBase.translation();
     rawFromWorld_.linear() = levelFix_ * rawFromWorld_.rotation();
     rawFromWorld_.translation() = at + levelFix_ * (rawFromWorld_.translation() - at);
+    // The rest of SteamVR's level error, which the stock driver estimated from Valve's
+    // accelerometers, maybe years ago: 1.4-1.9 deg in a user's 2021 universe made the view
+    // lean one way facing forward and the other way turned around, and no floor tool fixes
+    // a tilt. Our room's level comes from the devices' own gravity, so once it has settled
+    // (or after kTrimWaitSeconds, whatever it is) the frame is turned to it, gliding in, about
+    // SteamVR's origin (the play area's floor: its height there stays), and then held for the
+    // session: the same each session within our level's accuracy, never a frame that drifts.
+    // A new room (a room reset) has its own level, learned again: the trim decided against the old one
+    // no longer holds (after a reset, the old room, imported from this very universe, had needed none, and the
+    // universe's own tilt came back for the rest of the session). Decided again once the new level has
+    // settled, gliding from where it is.
+    const double now = snapshot.hostTime;
+    if (snapshot.roomId != trimRoom_) {
+      if (!trimRoom_.empty()) { trimDecided_ = false; firstTime_ = now; pendingUp_.setZero(); confirmAt_ = -1; }
+      trimRoom_ = snapshot.roomId;
+    }
+    if (firstTime_ < 0) firstTime_ = now;
+    // A large trim is taken only once a second look, kConfirmSeconds later, agrees: after a room reset, one was
+    // decided at 16.5 deg while the room itself agreed with the old one to 0.4 deg (and with SteamVR's frame to 2),
+    // and the whole world tilted toward it. A real difference is still there 10 s later; a passing one isn't.
+    if (!trimDecided_ && (snapshot.levelSettled || now - firstTime_ > kTrimWaitSeconds) && now >= confirmAt_) {
+      const Eigen::Vector3d up = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
+      const double degrees = std::acos(std::clamp(up.y(), -1.0, 1.0)) * 57.29577951308232;
+      const bool large = degrees > kConfirmAboveDegrees;
+      if (large && !(pendingUp_.norm() > 0 && std::acos(std::clamp(pendingUp_.dot(up), -1.0, 1.0)) * 57.29577951308232 <= kConfirmAgreeDegrees)) {
+        pendingUp_ = up;  // look again later
+        confirmAt_ = now + kConfirmSeconds;
+      } else {
+        trimDecided_ = true;
+        pendingUp_.setZero();
+        trimTarget_ = Eigen::Quaterniond::FromTwoVectors(up, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        trimDegrees_ = degrees;
+        ++trimDecisions_;
+      }
+    }
+    const double dt = trimTime_ < 0 ? 0 : std::clamp(now - trimTime_, 0.0, 0.1);
+    trimTime_ = now;
+    const Eigen::AngleAxisd left(trimTarget_ * trim_.transpose());
+    if (left.angle() > 1e-9)
+      trim_ = Eigen::AngleAxisd(std::min(left.angle(), kTrimRad * dt), left.axis()).toRotationMatrix() * trim_;
+    rawFromWorld_ = Eigen::Isometry3d(trim_) * rawFromWorld_;
     roomId_ = reference_.Active()->id;
     return true;
   }

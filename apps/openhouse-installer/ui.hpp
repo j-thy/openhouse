@@ -8,11 +8,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/nordic_dfu.hpp"
 #include "device_type.hpp"
 #include "drives.hpp"
 #include "driver_install.hpp"
@@ -61,9 +63,15 @@ template <class T>
 class Watcher {
  public:
   ~Watcher() { Stop(); }
-  void Start(std::function<T()> look, double seconds) {
+  // keepLast: until its first look, it shows what the last run had (the home page's dongle
+  // check: back on the page, its badge was empty for the length of a scan).
+  void Start(std::function<T()> look, double seconds, bool keepLast = false) {
     Stop();
     auto state = std::make_shared<State>();
+    if (keepLast && haveLast_) {
+      state->value = last_;
+      state->have = true;
+    }
     state_ = state;
     std::thread([state, look, seconds] {
       t_scan = true;
@@ -80,7 +88,14 @@ class Watcher {
     }).detach();
   }
   void Stop() {
-    if (state_) state_->stop = true;
+    if (state_) {
+      state_->stop = true;
+      std::lock_guard l(state_->m);
+      if (state_->have) {
+        last_ = state_->value;
+        haveLast_ = true;
+      }
+    }
     state_.reset();
   }
   T Value() const {
@@ -88,6 +103,7 @@ class Watcher {
     std::lock_guard l(state_->m);
     return state_->value;
   }
+  bool Active() const { return state_ != nullptr; }
   bool Have() const { return state_ && state_->have; }
 
  private:
@@ -97,13 +113,16 @@ class Watcher {
     T value{};
   };
   std::shared_ptr<State> state_;
+  T last_{};
+  bool haveLast_ = false;
 };
 
 class Ui {
  public:
   Ui();
-  static void SetUpImGui();
+  static void SetUpImGui(float k = 1.0f);
   void SetLogo(uint64_t texture) { logo_ = texture; }
+  void SetScaleDrawer(std::function<void()> drawer) { drawScale_ = std::move(drawer); }
   void Draw(float width, float height);
   // Testing (OPENHOUSE_INSTALLER_PAGE): the page shown first. "kuroshin": its DFU instructions.
   void ShowForTest(const std::string& page);
@@ -112,6 +131,7 @@ class Ui {
   // --install: installs right away (closing SteamVR), then offers a dongle update if one is due.
   void StartAutoInstall();
   void StartAutoUninstall();  // --uninstall: the same, uninstalling
+  void StartDongleUpdate();   // --dongles: the dongle update page, closing SteamVR / Monado when it needs to
   bool QuitRequested() const { return quit_; }
 
  private:
@@ -127,7 +147,12 @@ class Ui {
   bool RuntimesClosed();
   bool DeviceAccess();  // Linux: draws the udev notice; true when this user can open devices  // draws the "close SteamVR" notice; true when nothing is running
   void Back(Page to);
-  bool BackButton(const char* label = "< Back");  // Back's button, for a step back within a page
+  // The back action for this page/step, drawn as one button pinned to the top of the page (Draw), so it
+  // keeps the same spot no matter how far the content below it runs. Pages register it where they used to
+  // draw their own back button; the last registration in a frame wins.
+  void RegisterBack(std::function<void()> action, const char* label = nullptr);
+  std::function<void()> backAction_;
+  const char* backLabel_ = nullptr;
 
   void Home();
   void InstallPage(bool install);
@@ -152,6 +177,7 @@ class Ui {
 
   Page page_ = Page::Home;
   uint64_t logo_ = 0;
+  std::function<void()> drawScale_;
   SteamVR steamvr_;
   DriverStatus status_;
   bool askSteamVR_ = false;
@@ -161,7 +187,7 @@ class Ui {
   double runningChecked_ = -1, accessChecked_ = -1;
   bool haveAccess_ = true;
   Job job_, closeJob_;
-  bool monadoCheck_ = true;
+  MonadoCheck monadoCheck_ = InstalledMonadoCheck();   // Linux: Envision plugin, systemd service or neither
   bool autoInstall_ = false, autoStarted_ = false, autoClosed_ = false;
   std::atomic<bool> quit_{false};  // set by the update job
   std::string updateTag_;
@@ -188,9 +214,31 @@ class Ui {
   bool sawUnplug_ = false;
 
   // Dongle flow
-  enum class DongleStep { Board, Detect, Flashing, Done } dongleStep_ = DongleStep::Board;
+  enum class DongleStep { Board, Other, SlimeVr, IndexWarning, Detect, Neko, Flashing } dongleStep_ = DongleStep::Board;
+  bool confirmedIndex_ = false;        // the Index warning accepted
+  bool confirmedIndexFlash_ = false;   // and again when flashing it
   int dongleBoard_ = 0;  // board picked: 0 UF2, 1 Holyiot 21017, 2 PCA10059 (DoormanDongleInfo::board)
-  struct DongleSeen { std::vector<Uf2Drive> drives; std::vector<std::string> ports; std::vector<DoormanDongleInfo> dongles; };
+  struct DongleSeen {
+    std::vector<Uf2Drive> drives;
+    std::vector<lh::dfu::BootloaderPort> ports;
+    std::vector<lh::dfu::SlimeVrPort> slimeReceivers;
+    std::vector<DoormanDongleInfo> dongles;
+    std::vector<std::string> indexRadios, indexBootloaders;   // the Index's stock radios, and radios in Valve's bootloader
+    std::vector<NekoVrRadio> neko;                            // every receiver's radios (the Index page: the ones it leaves out)
+  };
+  std::function<bool(Job&)> indexFlash_;   // waits for the Index (or NekoVR) popup's Continue
+  bool indexRestore_ = false;              // ...and it puts SteamVR's radio firmware back
+  bool indexRestoreOnly_ = false;          // the Index or NekoVR page from Restore Firmware: restore buttons only
+  int nekoCount_ = 0;                      // radios the NekoVR popup is about
+  uint16_t nekoVersion_ = 0;               // the packaged Doorman for Index radios, read as the NekoVR list opens
+  bool nekoJob_ = false;                   // the job running or done is the NekoVR list's: Flash Again goes back there
+  std::optional<bool> nekoChosen_;         // the user's answer to nekoAsk_: synced or not (none: read the radios)
+  std::atomic<bool> nekoAsk_{false};       // it wrote nothing: no radio said which firmware the receiver came with
+  void WatchNekoVr();
+  void WatchDongles(int board);
+  void DetectedSlimeVrReceivers();
+  void StartSlimeVrFlash(const lh::dfu::SlimeVrPort& receiver, const lh::doorman_boards::Board& board);
+  void StartDongleFlash(std::function<bool(Job&)> work);
   Watcher<DongleSeen> dongleSeen_;
   std::string dongleResult_;
 
@@ -199,7 +247,6 @@ class Ui {
   Watcher<std::vector<WiredDevice>> wired_;
   Watcher<std::vector<WirelessDevice>> wireless_;
   std::set<std::string> checked_;
-  std::set<std::string> accepted_;  // unknown devices the user accepted to flash anyway
   std::vector<StockModel> stockModels_;
   std::map<std::string, int> stockChoice_;  // doorman-dongle-manager device -> stockModels_ index
   std::vector<std::pair<std::string, std::string>> results_;  // device, result

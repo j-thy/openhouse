@@ -547,6 +547,69 @@ TEST(RoomMap, LevelAndSolverCorrectionsAreNeverSteps) {
   EXPECT_NEAR((room.Base(2)->worldFromBase.translation() - placed.translation()).norm(), 0.03, 1e-3);  // the solve, weighed against what the room knew
 }
 
+// What SteamVR's frame is levelled to (RawAlignment): a fresh origin's base accelerometer isn't
+// settled; a level is once no new one has come for 60 s and it has glided in; a stored room's
+// origin (small variance, no level this session) is settled at once.
+TEST(RoomMap, LevelSettlesOnceItStopsChanging) {
+  // The level is the average of the devices' estimates, one every 2 s: settled after kSettledSamples of
+  // them, once the level has glided in.
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));  // its accelerometer only
+  double t = 100;
+  room.Advance(t);
+  EXPECT_FALSE(room.LevelSettled());
+  for (; t < 110; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {0.03, 0}, 1e-6, t); }
+  EXPECT_FALSE(room.LevelSettled()) << "levelled, but from a few estimates";
+  EXPECT_LT(room.Base(1)->levelSamples, RoomMap::kSettledSamples);
+  for (; t < 175; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {0.03, 0}, 1e-6, t); }
+  EXPECT_GE(room.Base(1)->levelSamples, RoomMap::kSettledSamples);
+  EXPECT_TRUE(room.LevelSettled());
+
+  // An estimate that claims to be sure counts no more than any other: a stray one 1.7 deg off (claiming
+  // 0.02 deg) moves a level of 30+ estimates by under 0.1 deg. One not converged yet isn't taken.
+  const auto pitchOf = [](const RoomMap& r) { return std::asin(std::clamp(-r.Base(1)->worldFromBase.rotation()(1, 2), -1.0, 1.0)); };
+  const double before = pitchOf(room);
+  room.RefineOriginTilt(1, {0.06, 0}, 1e-7, t);
+  for (double u = t; u < t + 60; u += 0.01) room.Advance(u), room.RefineOriginTilt(1, {0.03, 0}, 1e-6, u);
+  t += 60;
+  EXPECT_LT(std::abs(pitchOf(room) - before), 0.1 * 0.0175) << "a stray estimate barely moves it";
+  const int samples = room.Base(1)->levelSamples;
+  for (double u = t; u < t + 10; u += 0.01) room.Advance(u), room.RefineOriginTilt(1, {0.2, 0}, 0.01, u);
+  EXPECT_EQ(room.Base(1)->levelSamples, samples) << "an unconverged estimate (6 deg sigma) isn't taken";
+
+  // A stored room keeps its count: settled at once.
+  const std::string path = ::testing::TempDir() + "level_settled_room.json";
+  {
+    std::ofstream f(path);
+    f << R"({"rooms": [{"id": "room-1", "source": "lh", "updated": 1, "bases": [{"serial": 1, "pose": {"position": [0, 0, 0],
+        "orientation": [1, 0, 0, 0]}, "rotationVariance": 1e-6, "origin": true, "levelSamples": 120}]}]})";
+  }
+  RoomMap stored;
+  ASSERT_TRUE(stored.Load(path));
+  stored.OnBaseSeen(Config(1), {});
+  ASSERT_NE(stored.Base(1), nullptr);
+  EXPECT_EQ(stored.Base(1)->levelSamples, 120);
+  EXPECT_TRUE(stored.LevelSettled());
+
+  // A room from SteamVR's database: its heading, origin and floor, but its level is the stock
+  // driver's, so the devices level it before it is settled, as a new room.
+  RoomMap imported;
+  ASSERT_TRUE(imported.ImportSteamDatabase(R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+      "base_stations": [{"base_serial_number": 1, "target_pose": {"pose": [0, 0, 0, 1, 0, 0, 0], "variance": 0}}]}]})"));
+  imported.OnBaseSeen(Config(1), {});
+  ASSERT_NE(imported.Active(), nullptr);
+  ASSERT_EQ(imported.Active()->id, "steamvr-77");
+  EXPECT_DOUBLE_EQ(imported.Base(1)->rotationVariance, RoomMap::kImportedLevelVariance);
+  t = 100;
+  imported.Advance(t);
+  EXPECT_FALSE(imported.LevelSettled());
+  for (; t < 103; t += 0.01) { imported.Advance(t); imported.RefineOriginTilt(1, {0.0, 0}, 1e-6, t); }
+  EXPECT_GT(Eigen::AngleAxisd(imported.Base(1)->worldFromBase.rotation()).angle(), 0.0) << "levelled by the devices";
+  for (; t < 175; t += 0.01) { imported.Advance(t); imported.RefineOriginTilt(1, {0.0, 0}, 1e-6, t); }
+  EXPECT_TRUE(imported.LevelSettled());
+}
+
 TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
   RoomMap room;
   room.OnBaseSeen(Config(1), {});
@@ -850,11 +913,9 @@ TEST(DeviceRecovery, OcclusionCoastsForTheStockTimeoutAndKeepsCalibration) {
   EXPECT_TRUE(epoch);
 }
 
-// Switching LH1 -> LH2 mode, the last sorted frames reached the filter 0.17-0.31 s late, behind the
-// time the IMU had carried it to, and the LH2 light only came 0.5-1.5 s after the switch. Light the
-// filter skips for being late isn't light that doesn't fit: it used to restart tracking 0.45 s in
-// (live: 12 of 45 such switches). Light that comes in time and is refused still does.
-TEST(DeviceRecovery, LateLightIsNotRefusedLight) {
+// A sweep can arrive too late or provide no usable measurements after sensor filtering.
+// Only a well-lit update that the pose filter actually rejects should trigger early recovery.
+TEST(DeviceRecovery, SkippedLightIsNotRefusedLight) {
   TrackedObjectModel model;
   model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
                   {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
@@ -884,8 +945,54 @@ TEST(DeviceRecovery, LateLightIsNotRefusedLight) {
   DeviceTrackerTestAccess::Check(tracker, 10.6);
   EXPECT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
   EXPECT_FALSE(restarted());
-  for (int i = 0; i < 12; ++i) DeviceTrackerTestAccess::Frame(tracker, frame(10.62 + 0.008 * i, i & 1));  // in time
+  for (int i = 0; i < 12; ++i) {
+    auto duplicateHits = frame(10.62 + 0.008 * i, i & 1);
+    const auto hits = duplicateHits.samples;
+    duplicateHits.samples.insert(duplicateHits.samples.end(), hits.begin(), hits.end());
+    DeviceTrackerTestAccess::Frame(tracker, duplicateHits);
+  }
   DeviceTrackerTestAccess::Check(tracker, 10.8);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_FALSE(restarted());
+  for (int i = 0; i < 7; ++i) DeviceTrackerTestAccess::Frame(tracker, frame(10.82 + 0.008 * i, i & 1));
+  auto unsynced = frame(10.89, 1);
+  unsynced.rightSyncIsReal = false;
+  DeviceTrackerTestAccess::Frame(tracker, unsynced);
+  DeviceTrackerTestAccess::Check(tracker, 10.9);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_FALSE(restarted());
+
+  auto matchingFrame = [&](double time) {
+    auto good = frame(time, 0);
+    for (auto& sample : good.samples) {
+      const auto& p = model.points[sample.sensor];
+      sample.angle = lh::model::Lh1Angle(0, p[0], p[1], p[2] - 2, base.cal.data());
+    }
+    return good;
+  };
+  DeviceTrackerTestAccess::Frame(tracker, matchingFrame(10.95));
+  const double fix = DeviceTrackerTestAccess::Core(tracker).LastOpticalTime();
+  ASSERT_GT(fix, seed.time);
+  for (int i = 0; i < 7; ++i) DeviceTrackerTestAccess::Frame(tracker, frame(10.97 + 0.008 * i, i & 1));
+  auto weak = matchingFrame(11.04);
+  weak.samples.resize(1);
+  DeviceTrackerTestAccess::Frame(tracker, weak);
+  EXPECT_DOUBLE_EQ(DeviceTrackerTestAccess::Core(tracker).LastOpticalTime(), fix);
+  DeviceTrackerTestAccess::Check(tracker, fix + 0.51);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_FALSE(restarted());
+  DeviceTrackerTestAccess::Frame(tracker, frame(fix + 0.52, 0));
+  DeviceTrackerTestAccess::Check(tracker, fix + 0.53);
+  ASSERT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_TRUE(restarted());
+
+  seed.time = 12.0;
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+  for (int i = 0; i < 8; ++i) DeviceTrackerTestAccess::Frame(tracker, frame(12.01 + 0.008 * i, i & 1));
+  DeviceTrackerTestAccess::Check(tracker, 12.5);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_FALSE(restarted());
+  DeviceTrackerTestAccess::Check(tracker, 12.51);
   EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
   EXPECT_TRUE(restarted());
 }
@@ -955,6 +1062,53 @@ TEST(RoomMap, PersistsRoomsConfigsAndOotxFrames) {
   second.OnBaseSeen(Config(0x11), moved);
   EXPECT_TRUE(second.Base(0x11)->origin);  // the origin itself is never relearned
   std::filesystem::remove(path);
+}
+
+namespace {
+double testNow = 1e9;
+double TestClock() { return testNow; }
+}  // namespace
+
+// Two rooms, a base in each: walking from one into the other moves to it once the first room's
+// base is out of sight, and back again (it stayed in the first room for good).
+TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
+  const auto dir = std::filesystem::temp_directory_path();
+  const auto pid = std::to_string(lh::platform::ProcessId());
+  const auto a = (dir / ("lh-test-rooma-" + pid + ".json")).string(), b = (dir / ("lh-test-roomb-" + pid + ".json")).string();
+  RoomMap::SetClockForTest(&TestClock);
+  {
+    RoomMap room;
+    room.OnBaseSeen(Config(0x11), {});
+    room.EstablishOrigin(0x11, {0.0, 0.0}, 1e-6);
+    ASSERT_TRUE(room.Save(a));
+    testNow += 10;
+    RoomMap other;
+    other.OnBaseSeen(Config(0x22), {});
+    other.EstablishOrigin(0x22, {0.0, 0.0}, 1e-6);
+    ASSERT_TRUE(other.Save(b));
+  }
+  auto ja = nlohmann::json::parse(ReadFile(a)), jb = nlohmann::json::parse(ReadFile(b));
+  for (auto& r : jb["rooms"]) ja["rooms"].push_back(r);
+  for (auto& c : jb["baseStations"]) ja["baseStations"].push_back(c);
+  std::ofstream(a) << ja.dump();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 5;
+  room.OnBaseSeen(Config(0x22), {});  // both in view: stay
+  EXPECT_EQ(room.Active()->id, first);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), {});  // only the second room's base for a minute
+  ASSERT_NE(room.Base(0x22), nullptr);
+  EXPECT_NE(room.Active()->id, first);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x11), {});  // and back
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+  std::filesystem::remove(a);
+  std::filesystem::remove(b);
 }
 
 struct ReplayResult {

@@ -1,10 +1,16 @@
 #include "platform/platform.hpp"
+#include "common/i18n.hpp"
 #include "driver_check.hpp"
+#include "telemetry_client.hpp"
 
 #include <lh/github.hpp>
+#include <lh/telemetry.hpp>
 #include <lh/version.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <optional>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +19,8 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -94,7 +102,7 @@ fs::path FindInstaller() {
 // openhouse-installer --update / --repair, on its own: it closes SteamVR (and with it this overlay).
 bool StartInstaller(const std::string& mode, std::string* error) {
   fs::path installer = FindInstaller();
-  if (installer.empty()) { *error = "Run the openhouse installer again"; return false; }
+  if (installer.empty()) { *error = TR("Run the openhouse installer again"); return false; }
 #ifdef _WIN32
   // Uninstall removes the saved package, which a running installer can't do to itself on Windows:
   // a copy in the temp folder uninstalls instead.
@@ -115,7 +123,7 @@ bool StartInstaller(const std::string& mode, std::string* error) {
   BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_BREAKAWAY_FROM_JOB, nullptr,
                            installer.parent_path().c_str(), &si, &pi);
   if (!ok) ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, installer.parent_path().c_str(), &si, &pi);
-  if (!ok) { *error = "Couldn't start the installer"; return false; }
+  if (!ok) { *error = TR("Couldn't start the installer"); return false; }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
 #else
@@ -139,7 +147,7 @@ bool StartInstaller(const std::string& mode, std::string* error) {
   pid_t pid = 0;
   const int rc = posix_spawn(&pid, path.c_str(), nullptr, &attr, argv, envp.data());
   posix_spawnattr_destroy(&attr);
-  if (rc != 0) { *error = "Couldn't start the installer"; return false; }
+  if (rc != 0) { *error = TR("Couldn't start the installer"); return false; }
   std::thread([pid] { int status = 0; waitpid(pid, &status, 0); }).detach();
 #endif
   return true;
@@ -159,14 +167,21 @@ void OpenUrl(const std::string& url) {
 bool g_underSteamVR = false;  // the overlay under SteamVR (else --check: Monado / WiVRn)
 
 std::string DialogText(const NoticeState& n) {
-  if (n.kind == NoticeKind::Replaced) return "A SteamVR update replaced the openhouse driver.";
-  return "openhouse " + n.tag + " is available (you have v" + std::string(lh::kVersion) + ").";
+  if (n.kind == NoticeKind::Replaced) return TR("A SteamVR update replaced the openhouse driver.");
+  if (n.kind == NoticeKind::Firmware) return lh::i18n::Fmt(TR("These need a firmware update:\n%s"), n.tag.c_str());
+  return lh::i18n::Fmt(TR("openhouse %s is available (you have v%s)."), n.tag.c_str(), lh::kVersion);
 }
 std::string ConfirmText(const NoticeState& n, NoticeAction a) {
-  const std::string question = a == NoticeAction::Uninstall ? "Uninstall openhouse?"
-                               : n.kind == NoticeKind::Replaced ? "Fix openhouse?" : "Update openhouse to " + n.tag + "?";
-  return question + "\n\nVR will shut down. These will be closed:\n" + ClosingText(g_underSteamVR) +
-         (a == NoticeAction::Uninstall ? "\n\nYour room and settings are kept." : "");
+  const std::string question = a == NoticeAction::Uninstall ? TR("Uninstall openhouse?")
+                               : n.kind == NoticeKind::Replaced ? TR("Fix openhouse?")
+                               : n.kind == NoticeKind::Firmware ? TR("Update the firmware?")
+                                                                : lh::i18n::Fmt(TR("Update openhouse to %s?"), n.tag.c_str());
+  if (n.kind == NoticeKind::Firmware && a != NoticeAction::Uninstall)
+    return question + "\n\n" + TR("The firmware updater opens on your desktop.");
+  std::string text = question + "\n\n" +
+      lh::i18n::Fmt(TR("VR will shut down. These will be closed:\n%s"), ClosingText(g_underSteamVR).c_str());
+  if (a == NoticeAction::Uninstall) text += std::string("\n\n") + TR("Your room and settings are kept.");
+  return text;
 }
 
 // ---- the desktop dialogs: Update (Fix) / Ignore, then a confirmation ----
@@ -210,32 +225,30 @@ LRESULT CALLBACK RenameButtons(int code, WPARAM wParam, LPARAM lParam) {
     }
     SetDlgItemTextW(box, IDCANCEL, g_cancel);
     UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
   }
   return CallNextHookEx(g_hook, code, wParam, lParam);
 }
 // 0: the first button, 1: the middle one (when given), 2: cancel. In front of everything, a warning
 // icon, no sound (the icon is the box's own, which plays none).
-int Ask(const std::string& text, const wchar_t* first, const wchar_t* second, const wchar_t* cancel) {
-  g_first = first;
-  g_second = second;
-  g_cancel = cancel;
+int Ask(const std::string& text, const std::string& first, const std::string& second, const std::string& cancel) {
+  const auto body = lh::platform::ToWide(text);
+  const auto title = lh::platform::ToWide(kTitle);
+  const auto firstLabel = lh::platform::ToWide(first);
+  const auto secondLabel = lh::platform::ToWide(second);
+  const auto cancelLabel = lh::platform::ToWide(cancel);
+  g_first = firstLabel.c_str();
+  g_second = second.empty() ? nullptr : secondLabel.c_str();
+  g_cancel = cancelLabel.c_str();
   g_hook = SetWindowsHookExW(WH_CBT, RenameButtons, nullptr, GetCurrentThreadId());
-  MSGBOXPARAMSA box{sizeof box};
-  box.lpszText = text.c_str();
-  box.lpszCaption = kTitle;
-  box.dwStyle = (second ? MB_YESNOCANCEL : MB_OKCANCEL) | MB_USERICON | MB_TOPMOST | MB_SETFOREGROUND;
-  box.lpszIcon = MAKEINTRESOURCEA(32515);  // IDI_WARNING, from the system (hInstance null)
-  const int r = MessageBoxIndirectA(&box);
+  MSGBOXPARAMSW box{sizeof box};
+  box.lpszText = body.c_str();
+  box.lpszCaption = title.c_str();
+  box.dwStyle = (second.empty() ? MB_OKCANCEL : MB_YESNOCANCEL) | MB_USERICON | MB_TOPMOST | MB_SETFOREGROUND;
+  box.lpszIcon = MAKEINTRESOURCEW(32515);  // IDI_WARNING, from the system (hInstance null)
+  const int r = MessageBoxIndirectW(&box);
+  if (g_hook) UnhookWindowsHookEx(g_hook);  // the dialog failed to open
   return r == IDOK || r == IDYES ? 0 : r == IDNO ? 1 : 2;
-}
-NoticeAction AskUser(const NoticeState& n) {
-  if (n.kind != NoticeKind::Replaced) return Ask(DialogText(n), L"Update", nullptr, L"Ignore") == 0 ? NoticeAction::Update : NoticeAction::Ignore;
-  const int r = Ask(DialogText(n), L"Fix", L"Uninstall openhouse", L"Ignore");
-  return r == 0 ? NoticeAction::Update : r == 1 ? NoticeAction::Uninstall : NoticeAction::Ignore;
-}
-bool Confirm(const NoticeState& n, NoticeAction a) {
-  return Ask(ConfirmText(n, a), a == NoticeAction::Uninstall ? L"Uninstall" : n.kind == NoticeKind::Replaced ? L"Fix" : L"Update",
-             nullptr, L"Cancel") == 0;
 }
 #else
 std::string Quoted(const std::string& s) {
@@ -295,16 +308,17 @@ int Ask(const std::string& text, const std::string& first, const std::string& se
   Log("no dialog tool: notification only");
   return 2;
 }
+#endif
+
 NoticeAction AskUser(const NoticeState& n) {
-  if (n.kind != NoticeKind::Replaced) return Ask(DialogText(n), "Update", "", "Ignore") == 0 ? NoticeAction::Update : NoticeAction::Ignore;
-  const int r = Ask(DialogText(n), "Fix", "Uninstall openhouse", "Ignore");
+  if (n.kind != NoticeKind::Replaced) return Ask(DialogText(n), TR("Update"), "", TR("Ignore")) == 0 ? NoticeAction::Update : NoticeAction::Ignore;
+  const int r = Ask(DialogText(n), TR("Fix"), TR("Uninstall openhouse"), TR("Ignore"));
   return r == 0 ? NoticeAction::Update : r == 1 ? NoticeAction::Uninstall : NoticeAction::Ignore;
 }
 bool Confirm(const NoticeState& n, NoticeAction a) {
-  return Ask(ConfirmText(n, a), a == NoticeAction::Uninstall ? "Uninstall" : n.kind == NoticeKind::Replaced ? "Fix" : "Update", "",
-             "Cancel") == 0;
+  return Ask(ConfirmText(n, a), a == NoticeAction::Uninstall ? TR("Uninstall") : n.kind == NoticeKind::Replaced ? TR("Fix") : TR("Update"), "",
+             TR("Cancel")) == 0;
 }
-#endif
 
 // Until Update/Fix (confirmed) or Ignore, here or in the overlay. Cancel on the confirmation asks
 // the first question again.
@@ -335,7 +349,10 @@ std::string NewerRelease() {
 
 void Set(NoticeKind kind, const std::string& tag) {
   std::lock_guard lock(g_mutex);
-  if (g_notice.kind != NoticeKind::None) return;  // the first one found stays
+  if (g_notice.kind != NoticeKind::None && !g_notice.handled) return;  // the one up stays until it's dealt with
+  const int generation = g_notice.generation + 1;
+  g_notice = NoticeState{};
+  g_notice.generation = generation;
   g_notice.kind = kind;
   g_notice.tag = tag;
 }
@@ -349,8 +366,9 @@ NoticeState Notice() {
 std::string NoticeText() {
   const NoticeState n = Notice();
   if (n.kind == NoticeKind::None || n.handled) return {};
-  if (n.kind == NoticeKind::Replaced) return "A SteamVR update replaced the openhouse driver";
-  return "openhouse " + n.tag + " is available";
+  if (n.kind == NoticeKind::Replaced) return TR("A SteamVR update replaced the openhouse driver");
+  if (n.kind == NoticeKind::Firmware) return TR("Dongle or device firmware needs an update");
+  return lh::i18n::Fmt(TR("openhouse %s is available"), n.tag.c_str());
 }
 
 void ActOnNotice(NoticeAction action) {
@@ -361,12 +379,13 @@ void ActOnNotice(NoticeAction action) {
       if (g_notice.updating) return;  // the overlay and the dialog both pressed
       g_notice.updating = true;
     }
-    const bool replaced = n.kind == NoticeKind::Replaced;
+    const bool replaced = n.kind == NoticeKind::Replaced, firmware = n.kind == NoticeKind::Firmware;
     // The changelog, while the installer does the rest.
-    if (action == NoticeAction::Update && !replaced)
+    if (action == NoticeAction::Update && !replaced && !firmware)
       OpenUrl(n.tag.empty() ? std::string(kReleases) : "https://github.com/YusufOzmen01/openhouse/releases/tag/" + n.tag);
     std::string error;
-    const bool ok = StartInstaller(action == NoticeAction::Uninstall ? "--uninstall" : replaced ? "--repair" : "--update", &error);
+    const bool ok = StartInstaller(action == NoticeAction::Uninstall ? "--uninstall" : replaced ? "--repair" : firmware ? "--dongles" : "--update",
+                                  &error);
     std::lock_guard lock(g_mutex);
     g_notice.updating = ok;
     g_notice.handled = ok;
@@ -393,6 +412,85 @@ void OfferUpdate(const std::string& tag) {
   Set(NoticeKind::Newer, tag);
 }
 
+void RunFirmwareCheck(bool underSteamVR) {
+  g_underSteamVR = underSteamVR;
+  viewer::TelemetryClient client(lh::telemetry::PortFromEnvironment());
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  bool everConnected = false;
+  // Each Doorman Dongle that turns up (there at the start, plugged in or replugged later) is checked
+  // once: its firmware, and the radios of the devices that join it within kWindow.
+  struct Watch { Clock::time_point since; std::optional<Clock::time_point> settled; };
+  std::map<std::string, Watch> watching;
+  std::set<std::string> present;
+  constexpr auto kWindow = std::chrono::seconds(60);
+  for (;;) {
+    const auto now = Clock::now();
+    client.Poll(std::chrono::duration<double>(now.time_since_epoch()).count());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (client.Connected()) everConnected = true;
+    // Monado / WiVRn (--check): done once the driver has gone; nothing to watch if it never came.
+    if (!underSteamVR && ((everConnected && !client.Connected()) || (!everConnected && now - start > std::chrono::minutes(10)))) return;
+    if (!client.HaveState() || !client.FreshState(std::chrono::duration<double>(now.time_since_epoch()).count())) {
+      if (!client.Connected()) present.clear();   // a driver that comes back lists its dongles anew
+      continue;
+    }
+    const auto& receivers = client.Current().receivers;
+    std::set<std::string> nowPresent;
+    for (const auto& r : receivers)
+      if (r.slot >= 0) nowPresent.insert(r.serial.substr(0, r.serial.rfind('/')));
+    for (const auto& d : nowPresent)
+      if (!present.count(d)) { watching[d] = Watch{now, {}}; Log("firmware check: watching " + d); }
+    present = nowPresent;
+    std::string list;
+    for (auto it = watching.begin(); it != watching.end();) {
+      const std::string& dongle = it->first;
+      Watch& w = it->second;
+      if (!present.count(dongle)) { it = watching.erase(it); continue; }   // unplugged again
+      std::string found;
+      bool pending = false, unknownOff = false;
+      for (const auto& r : receivers) {
+        if (r.slot < 0 || r.serial.rfind(dongle + "/", 0) != 0) continue;
+        if (!r.firmware) pending = true;
+        if (r.linked && !r.radio) pending = true;
+        if (r.paired && !r.linked && !r.radio) unknownOff = true;   // off, and the dongle doesn't remember it
+        if (r.paired && r.radio && r.radioOld) {
+          char v[16];
+          std::snprintf(v, sizeof v, "%08X", r.radio);
+          found += "- " + (r.connected.empty() ? "Slot " + std::to_string(r.slot + 1) + " of " + dongle : r.connected) + " (radio " + v +
+                   (r.linked ? ")\n" : ", off)\n");
+        }
+        if (r.firmwareOld && found.find("Doorman Dongle " + dongle) == std::string::npos) {
+          char v[16];
+          std::snprintf(v, sizeof v, "%04X", r.firmware);
+          found.insert(0, "- Doorman Dongle " + dongle + " (firmware " + v + ")\n");
+        }
+      }
+      if (pending) w.settled.reset();
+      else if (!w.settled) w.settled = now;
+      const bool settled = w.settled && now - *w.settled >= std::chrono::seconds(5);
+      // Old firmware once its answers are in; up to date once its window is over.
+      if (settled && !found.empty()) {
+        // Devices that are off and whose radio isn't known (dongles before 0x002C don't keep it).
+        if (unknownOff) found += "- Turn on all the devices on " + dongle + " so they're updated too\n";
+        list += found;
+        it = watching.erase(it);
+        continue;
+      }
+      if (now - w.since > kWindow && !pending) { it = watching.erase(it); continue; }
+      ++it;
+    }
+    if (list.empty()) continue;
+    if (!list.empty() && list.back() == '\n') list.pop_back();
+    Log("firmware check: old firmware:\n" + list);
+    // A notice still waiting for an answer goes first (the overlay's card, the dialog).
+    while (Notice().kind != NoticeKind::None && !Notice().handled) std::this_thread::sleep_for(std::chrono::seconds(1));
+    Set(NoticeKind::Firmware, list);
+    Dialog();
+    if (Notice().updating) return;   // the installer takes over (and closes VR)
+  }
+}
+
 std::string JoinedPath(int argc, char** argv, int first) {
   // SteamVR hands over a manifest's "arguments" with their quotes, and may split a path with
   // spaces: the pieces are joined and the quotes dropped.
@@ -415,9 +513,10 @@ int RunDriverCheck(const std::string& folder, bool underSteamVR) {
   if (bytes.find(kMarker) != std::string::npos) {
     Log("driver is openhouse's: fine");
     const std::string tag = NewerRelease();
-    if (tag.empty()) return 0;
+    if (tag.empty()) { RunFirmwareCheck(underSteamVR); return 0; }
     Set(NoticeKind::Newer, tag);
     Dialog();
+    if (!Notice().updating) RunFirmwareCheck(underSteamVR);   // compared with the installed openhouse, not GitHub
     return 0;
   }
   Log("driver was replaced: telling the user");

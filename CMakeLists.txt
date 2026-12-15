@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.0.4 LANGUAGES CXX)
+project(liblighthouse VERSION 1.0.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,21 +73,32 @@ find_package(Threads REQUIRED)
 
 # ---- tracking: no hardware dependencies ---------------------------------------
 # ---- lh_common: what every layer shares (log levels) ---------------------------
-add_library(lh_common STATIC src/runtime/log_level.cpp src/common/net.cpp)
+add_library(lh_common STATIC src/runtime/log_level.cpp src/common/net.cpp src/common/host_load.cpp)
+# Translations for the apps (src/common/i18n.hpp): resources/locales/<lang>/*.po, embedded.
+file(GLOB LH_LOCALE_CATALOGS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/locales/*/*.po")
+set(LH_LOCALES_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/locales_embedded.cpp")
+add_custom_command(OUTPUT "${LH_LOCALES_CPP}"
+  COMMAND ${CMAKE_COMMAND} -DLOCALES=${CMAKE_CURRENT_SOURCE_DIR}/resources/locales -DOUT=${LH_LOCALES_CPP}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_locales.cmake
+  DEPENDS ${LH_LOCALE_CATALOGS} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_locales.cmake
+  COMMENT "Embedding translations" VERBATIM)
+add_library(lh_i18n STATIC src/common/i18n.cpp "${LH_LOCALES_CPP}")
+target_include_directories(lh_i18n PUBLIC src)
+target_compile_features(lh_i18n PUBLIC cxx_std_20)
 set_target_properties(lh_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(lh_common PUBLIC cxx_std_20)
 target_include_directories(lh_common PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(WIN32)
-  target_link_libraries(lh_common PUBLIC ws2_32)
+  target_link_libraries(lh_common PUBLIC ws2_32 advapi32)
 endif()
 
 # ---- lh_report: the bug report zip (driver and openhouse-overlay) ----------------
 add_library(lh_report STATIC src/report/bug_report.cpp)
 set_target_properties(lh_report PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(lh_report PRIVATE src)
-target_link_libraries(lh_report PUBLIC lh_common PRIVATE ZLIB::ZLIB)
+target_link_libraries(lh_report PUBLIC lh_common PRIVATE ZLIB::ZLIB nlohmann_json::nlohmann_json)
 if(WIN32)
   target_link_libraries(lh_report PRIVATE shell32 ole32)
 endif()
@@ -149,8 +160,14 @@ if(LH_BUILD_USB)
     src/transport/usb/raw_capture.cpp
     src/transport/usb/wireless_decoder.cpp
     src/transport/usb/usb_transport.cpp
-    src/transport/usb/doorman_dongle.cpp)
+    src/transport/usb/decode_queue.cpp
+    src/transport/usb/hid_list.cpp
+    src/transport/usb/doorman_dongle.cpp
+    src/transport/usb/doorman_homes.cpp)
   add_library(lh::usb ALIAS lh_usb)
+  if(WIN32)
+    target_link_libraries(lh_usb PRIVATE setupapi cfgmgr32 hid)   # hid_list.cpp: listing without device I/O
+  endif()
   set_target_properties(lh_usb PROPERTIES EXPORT_NAME usb POSITION_INDEPENDENT_CODE ON)
   target_compile_features(lh_usb PUBLIC cxx_std_20)
   target_include_directories(lh_usb PUBLIC
@@ -158,7 +175,7 @@ if(LH_BUILD_USB)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/transport/usb>
     $<$<BOOL:${HIDAPI_PARENT_DIR}>:$<BUILD_INTERFACE:${HIDAPI_PARENT_DIR}>>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-  target_include_directories(lh_usb PRIVATE src)
+  target_include_directories(lh_usb PRIVATE src doorman/common)   # doorman_versions.h
   target_link_libraries(lh_usb PUBLIC lh_common ${LH_HIDAPI_TARGET} Threads::Threads ZLIB::ZLIB)
   if(WIN32)
     target_link_libraries(lh_usb PUBLIC advapi32)
@@ -228,7 +245,24 @@ endif()
 option(LH_BUILD_OPENVR_DRIVER "Build the drop-in driver_lighthouse.so" ON)
 find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
-  add_library(driver_lighthouse MODULE src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/watchdog.cpp $<TARGET_OBJECTS:lh_runtime>)
+  # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
+  # without SteamVR) are both built from it.
+  # The repeaters' status icons (resources/icons/repeater): written next to SteamVR's own at start
+  file(GLOB_RECURSE LH_REPEATER_ICONS RELATIVE "${CMAKE_SOURCE_DIR}/resources/icons/repeater" CONFIGURE_DEPENDS
+       "${CMAKE_SOURCE_DIR}/resources/icons/repeater/*.png")
+  list(SORT LH_REPEATER_ICONS)
+  set(LH_REPEATER_ICONS_HPP "${CMAKE_BINARY_DIR}/generated/repeater_icons.hpp")
+  list(TRANSFORM LH_REPEATER_ICONS PREPEND "${CMAKE_SOURCE_DIR}/resources/icons/repeater/" OUTPUT_VARIABLE LH_REPEATER_ICON_PATHS)
+  list(JOIN LH_REPEATER_ICONS "|" LH_REPEATER_ICONS_ARG)
+  add_custom_command(OUTPUT "${LH_REPEATER_ICONS_HPP}"
+    COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}/resources/icons/repeater" "-DFILES=${LH_REPEATER_ICONS_ARG}"
+            -DNAME=RepeaterIcons "-DOUT=${LH_REPEATER_ICONS_HPP}" -P "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake"
+    DEPENDS ${LH_REPEATER_ICON_PATHS} "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake" VERBATIM)
+  add_library(lh_driver_objs OBJECT "${LH_REPEATER_ICONS_HPP}" src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/watchdog.cpp)
+  set_target_properties(lh_driver_objs PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(lh_driver_objs PRIVATE include src ${OPENVR_INCLUDE_DIR} "${CMAKE_BINARY_DIR}/generated")
+  target_link_libraries(lh_driver_objs PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
+  add_library(driver_lighthouse MODULE $<TARGET_OBJECTS:lh_driver_objs> $<TARGET_OBJECTS:lh_runtime>)
   if(WIN32)
     target_link_libraries(driver_lighthouse PRIVATE setupapi hid)  # stock_hmd: hiding devices from the stock DLL
     # HmdDriverFactory and our hidapi, for drivers that hook HID access (the .def says why).
@@ -257,6 +291,17 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   if(NOT WIN32 AND NOT APPLE)
     target_link_options(driver_lighthouse PRIVATE
       -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/openvr/exports.map -Wl,--no-undefined)
+  endif()
+  # lhsession: the driver without SteamVR (apps/lhsession/main.cpp), built in.
+  find_package(Threads REQUIRED)
+  add_executable(lhsession apps/lhsession/main.cpp $<TARGET_OBJECTS:lh_driver_objs> $<TARGET_OBJECTS:lh_runtime>)
+  target_include_directories(lhsession PRIVATE ${OPENVR_INCLUDE_DIR})
+  target_link_libraries(lhsession PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
+                        ${CMAKE_DL_LIBS} Threads::Threads)
+  if(WIN32)
+    target_link_libraries(lhsession PRIVATE setupapi hid)
+  else()
+    target_link_options(lhsession PRIVATE -static-libstdc++ -static-libgcc)
   endif()
 else()
   message(STATUS "OpenVR driver headers not found: skipping driver_lighthouse.so")
@@ -320,6 +365,20 @@ if(LH_BUILD_VIEWER)
       target_link_libraries(lh_imgui PRIVATE Freetype::Freetype)
     endif()
     target_compile_options(lh_imgui PRIVATE -w)
+
+    set(LH_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fusion-pixel")
+    set(LH_FONTS_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/fusion_pixel.hpp")
+    add_custom_command(OUTPUT "${LH_FONTS_HPP}"
+      COMMAND ${CMAKE_COMMAND} "-DROOT=${LH_FONT_DIR}" "-DFILES=OpenHousePixel-zh-Hans.ttf|OpenHousePixel-ja.ttf|OpenHousePixel-ko.ttf|OpenHousePixel-latin.ttf"
+              -DNAME=FusionPixel "-DOUT=${LH_FONTS_HPP}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_files.cmake"
+      DEPENDS "${LH_FONT_DIR}/OpenHousePixel-zh-Hans.ttf" "${LH_FONT_DIR}/OpenHousePixel-ja.ttf"
+              "${LH_FONT_DIR}/OpenHousePixel-ko.ttf" "${LH_FONT_DIR}/OpenHousePixel-latin.ttf"
+              "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_files.cmake"
+      COMMENT "Embedding Fusion Pixel UI fonts" VERBATIM)
+    add_library(lh_ui_fonts STATIC src/common/ui_fonts.cpp "${LH_FONTS_HPP}")
+    target_link_libraries(lh_ui_fonts PUBLIC lh_imgui lh_i18n)
+    install(DIRECTORY "${LH_FONT_DIR}/licenses/" DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/openhouse/fusion-pixel")
+
     add_executable(lhviz apps/lhviz/main.cpp $<TARGET_OBJECTS:lh_runtime>)
     target_include_directories(lhviz PRIVATE include)
     target_link_libraries(lhviz PRIVATE lh_imgui lh_tracking Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
@@ -334,7 +393,7 @@ if(LH_BUILD_VIEWER)
     add_executable(openhouse-viewer WIN32 apps/openhouse-viewer/main.cpp apps/openhouse-viewer/telemetry_client.cpp
                    apps/openhouse-viewer/log_view.cpp apps/openhouse-viewer/views.cpp)
     target_include_directories(openhouse-viewer PRIVATE src)
-    target_link_libraries(openhouse-viewer PRIVATE lh_common lh_report lh_imgui nlohmann_json::nlohmann_json)
+    target_link_libraries(openhouse-viewer PRIVATE lh_ui_fonts lh_common lh_report nlohmann_json::nlohmann_json)
     if(MSVC)
       target_link_options(openhouse-viewer PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
     endif()
@@ -347,14 +406,14 @@ if(LH_BUILD_VIEWER)
                      apps/openhouse-overlay/openvr_runtime.cpp apps/openhouse-overlay/update_check.cpp
                      apps/openhouse-overlay/driver_check.cpp
                      apps/openhouse-overlay/telemetry_client.cpp apps/openhouse-overlay/log_view.cpp
-                     apps/openhouse-overlay/views.cpp)
+                     apps/openhouse-overlay/views.cpp src/common/nordic_dfu.cpp)
       target_include_directories(openhouse-overlay PRIVATE src ${OPENVR_INCLUDE_DIR})
       if(LIGHTHOUSE_INCLUDE_DIR)
         target_compile_definitions(openhouse-overlay PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
       endif()
-      target_link_libraries(openhouse-overlay PRIVATE lh_common lh_report lh_imgui nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+      target_link_libraries(openhouse-overlay PRIVATE lh_ui_fonts lh_common lh_report nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
       if(WIN32)
-        target_link_libraries(openhouse-overlay PRIVATE winhttp shell32)
+        target_link_libraries(openhouse-overlay PRIVATE winhttp shell32 winmm setupapi cfgmgr32)
       endif()
       if(MSVC)
         target_link_options(openhouse-overlay PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
@@ -368,11 +427,17 @@ if(LH_BUILD_VIEWER)
                    apps/openhouse-installer/system.cpp apps/openhouse-installer/driver_install.cpp
                    apps/openhouse-installer/drives.cpp apps/openhouse-installer/radio.cpp
                    apps/openhouse-installer/device_type.cpp apps/openhouse-installer/self_update.cpp apps/openhouse-installer/shortcuts.cpp
-                   src/common/nordic_dfu.cpp)
+                   src/common/nordic_dfu.cpp src/common/valve_radio.cpp)
     target_include_directories(openhouse-installer PRIVATE include src apps/openhouse-overlay)
-    target_link_libraries(openhouse-installer PRIVATE lh_imgui ${LH_HIDAPI_TARGET} nlohmann_json::nlohmann_json)
+    # The udev rule it installs (Linux), from the one file the Nix package installs too.
+    file(READ "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules" LH_UDEV_RULES)
+    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/lh/udev_rules.h"
+         CONTENT "// Generated from cmake/linux/60-openhouse.rules.\n#pragma once\nconstexpr const char* kUdevRules = R\"udev(@LH_UDEV_RULES@)udev\";\n" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules")
+    target_include_directories(openhouse-installer PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    target_link_libraries(openhouse-installer PRIVATE lh_ui_fonts ${LH_HIDAPI_TARGET} nlohmann_json::nlohmann_json ZLIB::ZLIB)
     if(WIN32)
-      target_link_libraries(openhouse-installer PRIVATE shell32 ole32 uuid setupapi winhttp)
+      target_link_libraries(openhouse-installer PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp)
     else()
       target_link_options(openhouse-installer PRIVATE -static-libstdc++ -static-libgcc)
     endif()
@@ -387,14 +452,37 @@ if(LH_BUILD_VIEWER)
                      apps/doorman-dongle-manager/dongle.cpp apps/openhouse-overlay/telemetry_client.cpp src/common/nordic_dfu.cpp
                      apps/openhouse-overlay/update_check.cpp)
       target_include_directories(doorman-dongle-manager PRIVATE src src/transport/usb apps/openhouse-overlay)
-      target_link_libraries(doorman-dongle-manager PRIVATE lh_usb lh_common lh_imgui nlohmann_json::nlohmann_json)
+      target_link_libraries(doorman-dongle-manager PRIVATE lh_ui_fonts lh_usb lh_common nlohmann_json::nlohmann_json)
       if(WIN32)
-        target_link_libraries(doorman-dongle-manager PRIVATE winhttp shell32 setupapi)
+        target_link_libraries(doorman-dongle-manager PRIVATE winhttp shell32 setupapi cfgmgr32)
       endif()
       if(MSVC)
         target_link_options(doorman-dongle-manager PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
       endif()
       install(TARGETS doorman-dongle-manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+      # openhouse-updater: Doorman firmware updates (dongles, device radios, repeaters); a narrow window the
+      # driver also starts (--auto) when a device's radio is too old to track with.
+      add_executable(openhouse-updater WIN32 apps/openhouse-updater/main.cpp apps/openhouse-updater/ui.cpp
+                     apps/doorman-dongle-manager/dongle.cpp apps/openhouse-overlay/telemetry_client.cpp src/common/nordic_dfu.cpp
+                     src/common/valve_radio.cpp)
+      target_include_directories(openhouse-updater PRIVATE src src/transport/usb apps/openhouse-overlay apps/doorman-dongle-manager)
+      target_link_libraries(openhouse-updater PRIVATE lh_ui_fonts lh_usb lh_common nlohmann_json::nlohmann_json)
+      if(WIN32)
+        target_link_libraries(openhouse-updater PRIVATE shell32 setupapi cfgmgr32)
+      endif()
+      if(MSVC)
+        target_link_options(openhouse-updater PRIVATE /ENTRY:mainCRTStartup)
+      endif()
+      install(TARGETS openhouse-updater RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+      # openhouse-basestations: base station power and channels over Bluetooth (ShayBox's Lighthouse library),
+      # run by the driver as a helper process so the library never loads into vrserver / monado-service.
+      add_executable(openhouse-basestations apps/openhouse-basestations/main.cpp)
+      target_include_directories(openhouse-basestations PRIVATE src)
+      target_link_libraries(openhouse-basestations PRIVATE lh_common nlohmann_json::nlohmann_json)
+      if(NOT WIN32)
+        target_link_libraries(openhouse-basestations PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+      endif()
+      install(TARGETS openhouse-basestations RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
     # openhouse-compare: openhouse and SteamVR's own driver tracking side by side
     if(OPENVR_INCLUDE_DIR AND LH_BUILD_USB)
@@ -421,20 +509,29 @@ if(LH_BUILD_TESTS)
     tests/unit/test_pose_solver.cpp
     tests/unit/test_tracker.cpp
     tests/unit/test_direct_filter.cpp
+    tests/unit/test_disable_imu.cpp
     tests/unit/test_disambiguator_sob.cpp
     tests/unit/test_pulse_sorter.cpp
     tests/unit/test_mixed_light.cpp
     tests/unit/test_rotor_wobble.cpp
     tests/unit/test_rotor_reference.cpp
+    tests/unit/test_dongle_manager_board.cpp
+    tests/unit/test_slimevr_flash.cpp
+    tests/unit/test_base_auto_on_chase.cpp
     src/runtime/mixed_light.cpp)
-  target_include_directories(lh_unit_tests PRIVATE src)
-  target_link_libraries(lh_unit_tests PRIVATE lh_tracking nlohmann_json::nlohmann_json GTest::gtest_main)
+  target_include_directories(lh_unit_tests PRIVATE src apps/openhouse-basestations)
+  target_link_libraries(lh_unit_tests PRIVATE lh_tracking lh_i18n nlohmann_json::nlohmann_json GTest::gtest_main)
+  if(TARGET lh_ui_fonts)
+    target_sources(lh_unit_tests PRIVATE tests/unit/test_ui_fonts.cpp)
+    target_link_libraries(lh_unit_tests PRIVATE lh_ui_fonts)
+  endif()
   if(WIN32)
     target_link_libraries(lh_unit_tests PRIVATE advapi32 winhttp)
   endif()
   if(LH_BUILD_USB)
     target_sources(lh_unit_tests PRIVATE tests/unit/test_report_parser.cpp tests/unit/test_device_config.cpp
-      tests/unit/test_raw_capture.cpp tests/unit/test_radio_mode.cpp)
+      tests/unit/test_raw_capture.cpp tests/unit/test_radio_mode.cpp tests/unit/test_hid_list.cpp
+      tests/unit/test_doorman_channels.cpp)
     target_link_libraries(lh_unit_tests PRIVATE lh_usb)
     get_target_property(LH_USB_TARGET_TYPE lh_usb TYPE)
     if(LH_USB_TARGET_TYPE STREQUAL "STATIC_LIBRARY")
@@ -548,9 +645,12 @@ foreach(entry
     "lhcapture|openhouse device recorder"
     "openhouse-overlay|openhouse overlay|openhouse.ico"
     "doorman-dongle-manager|Doorman Dongle Manager|dongle-manager.ico"
+    "openhouse-updater|Doorman Firmware Updater|dongle-manager.ico"
     "openhouse-compare|openhouse and SteamVR driver comparison"
     "lhviz|openhouse developer viewer"
     "openhouse-viewer|openhouse driver status viewer"
+    "openhouse-basestations|openhouse base station Bluetooth helper|openhouse.ico"
+    "lhsession|openhouse session replay tool"
     "openhouse-installer|openhouse driver installer|openhouse.ico")
   string(REPLACE "|" ";" parts "${entry}")
   list(GET parts 0 name)

@@ -67,7 +67,11 @@ inline ImVec4 CardColor() { return ImVec4(0.11f, 0.122f, 0.157f, 0.92f); }
 
 enum class Icon {
   Download, Refresh, Trash, Chip, Restore, BaseStation, Wireless, Dongle, Tracker, Wire,
-  Overview, Map, Settings, Debug, About, Slots, Channels, Record, Folder, Wrench
+  Overview, Map, Settings, Debug, About, Slots, Channels, Record, Folder, Wrench, Headset,
+  Repeater,  // a dongle with two radio arcs on each side
+  Plug,      // a USB plug on its cable
+  Charger,   // a wall charger: prongs, body and a USB port
+  Timing     // a stopwatch: ring, crown, one hand
 };
 
 inline void Arc(ImDrawList* dl, ImVec2 c, float r, float a0, float a1, ImU32 col, float th) {
@@ -230,9 +234,61 @@ inline void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
       dl->AddCircle(c, h * 0.8f, col, 32, th);
       dl->AddCircleFilled(c, h * 0.42f, col, 24);
       break;
+    case Icon::Headset: {  // a headset from the front: the strap over the top, the faceplate, its cameras
+      const float t = th * 0.75f;
+      const auto B = [&](float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3) {
+        dl->AddBezierCubic(P(x0, y0), P(x1, y1), P(x2, y2), P(x3, y3), col, t);
+      };
+      const auto L = [&](float x0, float y0, float x1, float y1) { dl->AddLine(P(x0, y0), P(x1, y1), col, t); };
+      B(-0.7f, -0.3f, -0.6f, -0.95f, 0.6f, -0.95f, 0.7f, -0.3f);
+      L(-0.78f, -0.35f, 0.78f, -0.35f);
+      for (float k : {1.f, -1.f}) {   // each side, mirrored
+        B(0.78f * k, -0.35f, 0.95f * k, -0.35f, 0.95f * k, -0.2f, 0.93f * k, -0.05f);
+        L(0.93f * k, -0.05f, 0.86f * k, 0.42f);
+        B(0.86f * k, 0.42f, 0.84f * k, 0.52f, 0.78f * k, 0.55f, 0.68f * k, 0.55f);
+        L(0.68f * k, 0.55f, 0.22f * k, 0.55f);
+        dl->AddCircleFilled(P(0.62f * k, 0.33f), h * 0.1f, col, 16);
+      }
+      B(0.22f, 0.55f, 0.15f, 0.3f, -0.15f, 0.3f, -0.22f, 0.55f);   // the nose
+      break;
+    }
     case Icon::Folder: {
       const ImVec2 pts[] = {P(-0.85f, -0.6f), P(-0.25f, -0.6f), P(-0.1f, -0.4f), P(0.85f, -0.4f), P(0.85f, 0.7f), P(-0.85f, 0.7f)};
       dl->AddPolyline(pts, 6, col, ImDrawFlags_Closed, th);
+      break;
+    }
+    case Icon::Repeater: {
+      dl->AddRect(P(-0.22f, -0.15f), P(0.22f, 0.85f), col, th, 0, th);
+      dl->AddRect(P(-0.14f, -0.6f), P(0.14f, -0.15f), col, 0, 0, th);
+      dl->AddCircleFilled(P(0, 0.5f), h * 0.08f, col);
+      for (int i = 1; i <= 2; ++i) {
+        const float r = h * (0.22f + 0.3f * float(i));
+        Arc(dl, P(0, 0.3f), r, -pi * 0.2f, pi * 0.2f, col, th);
+        Arc(dl, P(0, 0.3f), r, pi * 0.8f, pi * 1.2f, col, th);
+      }
+      break;
+    }
+    case Icon::Plug:
+      dl->AddRect(P(-0.28f, -0.9f), P(0.28f, -0.42f), col, 0, 0, th);
+      dl->AddRectFilled(P(-0.42f, -0.42f), P(0.42f, 0.28f), col, th);
+      dl->AddLine(P(0, 0.28f), P(0, 0.92f), col, th * 1.3f);
+      break;
+    case Icon::Charger:
+      dl->AddLine(P(-0.3f, -0.92f), P(-0.3f, -0.6f), col, th * 1.3f);
+      dl->AddLine(P(0.3f, -0.92f), P(0.3f, -0.6f), col, th * 1.3f);
+      dl->AddRect(P(-0.62f, -0.6f), P(0.62f, 0.88f), col, th * 1.5f, 0, th);
+      dl->AddRectFilled(P(-0.26f, 0.42f), P(0.26f, 0.62f), col);
+      dl->PathLineTo(P(0.08f, -0.42f)); dl->PathLineTo(P(-0.16f, -0.02f)); dl->PathLineTo(P(0.12f, -0.02f)); dl->PathLineTo(P(-0.1f, 0.3f));
+      dl->PathStroke(col, 0, th);
+      break;
+    case Icon::Timing: {
+      const ImVec2 o = P(0, 0.12f);
+      dl->AddCircle(o, h * 0.72f, col, 32, th);
+      dl->AddLine(P(0, -0.6f), P(0, -0.85f), col, th * 1.3f);         // stem
+      dl->AddLine(P(-0.22f, -0.9f), P(0.22f, -0.9f), col, th * 1.3f);  // crown
+      dl->AddLine(P(0.52f, -0.5f), P(0.66f, -0.64f), col, th);         // side button
+      dl->AddLine(o, P(0.3f, -0.22f), col, th);                        // the hand
+      dl->AddCircleFilled(o, th * 0.9f, col, 12);
       break;
     }
   }

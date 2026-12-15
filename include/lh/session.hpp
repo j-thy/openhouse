@@ -14,12 +14,14 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "lh/log_level.hpp"
+#include "lh/types.hpp"
 
 namespace lh {
 
@@ -114,8 +116,10 @@ struct DeviceInfo {
   ControllerType controllerType = ControllerType::Index;  // Controller role only
   std::string model, manufacturer, renderModel, controllerRole;  // "left_hand"/"right_hand"
   std::string resourceRoot, inputProfile, registeredType;  // config resource_root, input_profile, registered_device_type
+  std::string configSerial;     // config device_serial_number ("IMMRSV-GLV-LEFT": a maker's own name)
   bool connected = false;
   bool enabled = true;          // disabled devices are listed but ignored entirely
+  bool imuDisabled = false;     // optical-only tracking (settings.json disableImuDevices)
   std::optional<int> batteryPercent;
   bool charging = false;
   std::string configJson;       // full device JSON (empty for bases)
@@ -134,6 +138,7 @@ struct BaseStationState {
   bool lh2 = false;             // a 2.0 base station (its light is LH2 words)
   double channelObservedAt = -1;  // host time of the last directly decoded LH2 OOTX
   std::string channel;          // as its display shows it: "A" "b" "c", lhbs multi "1".."4"; "" unknown
+  int conflict = -1;            // sharing its channel with another base (0-based: LH2 channel, multi slot, mode - 1); -1 none
   int faults = 0;
   bool origin = false;
   bool locked = false;          // placed well: only its own accelerometer moves it now
@@ -171,6 +176,7 @@ struct SessionSnapshot {
   uint64_t roomRevision = 0;
   std::string roomId;
   uint64_t originEpoch = 0;  // bumps when a knocked origin base was re-placed in the room
+  bool levelSettled = false;  // the room's level (gravity) is known and applied (RoomMap::LevelSettled)
 };
 
 enum class SessionEventType {
@@ -209,6 +215,34 @@ struct MixedLightOptions {
   bool operator==(const MixedLightOptions&) const = default;
 };
 
+// User channel policy for Doorman Dongles (settings.json "doormanChannels").
+// Channels are bitmasks over the 16 hop channels (bit k = 2404 + 5*k MHz).
+// Dongle firmware (cmd 0x36) requires at least 4 enabled channels per dongle (5 before 0x003A, 8 before 0x0030);
+// dynamic adaptive-hopping thresholds use cmd 0x30 (fw 0x0034+).
+struct DoormanChannelPolicy {
+  enum class Mode { Auto, Blacklist, Whitelist };
+  struct DongleRule {
+    Mode mode = Mode::Auto;
+    uint16_t mask = 0;  // Blacklist: excluded bits; Whitelist: allowed bits; Auto: ignored
+    bool operator==(const DongleRule&) const = default;
+  };
+  struct HopTuning {
+    uint8_t badPct = 8;          // 2..25: drop a channel losing > baseline + badPct (fw default 8)
+    uint8_t minOn = 0;           // 0 = built-in floor rule (8 on 0xFFFF, 4/3 in a home); 3..16 = explicit floor
+    uint8_t everywherePct = 20;  // 10..50: pause dropping when baseline >= everywherePct (fw default 20)
+    bool lowerQuartile = false;  // true = 25th-pct clean baseline instead of median (when >half band has Wi-Fi)
+    bool lockManual = false;     // true = disable firmware auto-drop inside `home`
+    bool operator==(const HopTuning&) const = default;
+  };
+  uint16_t globalBlacklist = 0;                 // excluded across all dongles (unless overridden)
+  std::map<std::string, DongleRule> dongles;    // per-dongle overrides, keyed by USB serial ("OHDG-...")
+  HopTuning tuning;                             // firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+)
+  // Four or more dongles side by side (a multi-radio receiver): 4 channels each instead of 3 homes of 5+ shared.
+  // No spare channel to drop for Wi-Fi, so it's opt-in; needs firmware 0x003A.
+  bool fourWaySplit = false;
+  bool operator==(const DoormanChannelPolicy&) const = default;
+};
+
 struct SessionOptions {
   // Input: a .lhraw capture (replay) or, when empty, live USB devices.
   std::string replayPath;
@@ -234,6 +268,9 @@ struct SessionOptions {
   // Devices to ignore (serials, e.g. "LHR-0704E07A"). Merged with the persisted
   // settings ($XDG_CONFIG_HOME/lh/settings.json) for live sessions.
   std::vector<std::string> disabledDevices;
+  // Devices whose IMU is ignored (optical-only mode, serials, e.g. "LHR-61420433").
+  // Merged with the persisted settings ($XDG_CONFIG_HOME/lh/settings.json) for live sessions.
+  std::vector<std::string> disableImuDevices;
   // Settings file; empty = default for live sessions, none for replays.
   std::string settingsPath;
   // Device JSON configs (*.json, e.g. from `lhtool configs`) of devices to create at start,
@@ -243,6 +280,12 @@ struct SessionOptions {
   std::string preinitDirectory;
   // Live USB: also record every raw report to this .lhraw (replayable).
   std::string capturePath;
+  // Live USB: always keep the last few minutes of raw reports here (SaveRecentCapture); empty: off.
+  std::string recentCaptureDir;
+  // Live USB, Doorman Dongles: where the device radio images are (a package's firmwares/radio) for
+  // over-the-air updates (empty: none), and whether a radio too old to track with is updated on its own.
+  std::string radioImageDir;
+  bool autoRadioUpdate = false;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;
@@ -270,6 +313,8 @@ class Session {
   // Enable/disable a device by serial. Disabled devices produce no poses, input or
   // room-map contributions. Persisted in the settings file when there is one.
   virtual void SetDeviceEnabled(const std::string& serial, bool enabled) = 0;
+  // Optical-only tracking for a device with a broken IMU; saved in settings.json (disableImuDevices).
+  virtual void SetDeviceImuDisabled(const std::string& serial, bool disabled) = 0;
   // Output tuning, for every device, applied at once: how long corrections take to show
   // (glide time constants, s; 0 = at once) and whether poses carry the acceleration for
   // the host to predict with. Defaults 0.06 s, 0.06 s, true.
@@ -279,9 +324,9 @@ class Session {
   virtual void SetMixedLight(const MixedLightOptions& options) = 0;
   // What's in force: settings.json "mixedLight" (or SessionOptions) until SetMixedLight.
   virtual MixedLightOptions MixedLight() const { return {}; }
-  // settings.json "hideLostDevices": a lost controller or tracker is reported as lost (the
-  // host hides it) instead of held where it was last seen. Off by default.
-  virtual bool HideLostDevices() const { return false; }
+  // Applied at once on live USB: restricts Doorman Dongle hop channels via cmd 0x36.
+  virtual void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) { (void)policy; }
+  virtual DoormanChannelPolicy DoormanChannelPolicyCurrent() const { return {}; }
 
   // Wireless receivers (dongles), live USB only: serial, and the device paired and
   // connected to it now ("" if none).
@@ -301,8 +346,32 @@ class Session {
     int devicesOnDongle = 0;     // openhouse: devices joined on the whole dongle
     std::string name;            // openhouse: the user's name for the slot's device, kept on the dongle
     bool keepsName = false;      // openhouse: the dongle keeps names (firmware 0x0025+)
+    int firmware = 0;            // openhouse: the dongle's firmware, 0 unknown
+    uint32_t radio = 0;          // openhouse: the slot's device radio firmware, 0 unknown
+    bool firmwareOld = false, radioOld = false;   // older than what this driver came with
+    // openhouse, on a main with repeaters in use (else -1): answers per second taken from a repeater, their
+    // share of the slot's answers, and the loss there would be without them (lossPercent is with them)
+    double viaRepeaterPerSec = -1, viaRepeaterPercent = -1, lossAlonePercent = -1;
+    bool radioIncompatible = false;   // openhouse: its radio is too old to track with until it's updated
+    // openhouse: its radio's update: "none", "waiting" (for the device to be on), "sending", "checking",
+    // "restarting", "turnOn" (turn the device on to finish), "done", "failed" (updateError says why)
+    std::string update = "none";
+    std::string diag;                            // openhouse: counters, last IMU/light, recoveries (bug reports)
+    std::string port;                            // watchman: where it's plugged in (USB controller, hub ports)
+    float updateProgress = 0;         // 0..1 while sending
+    std::string updateError;
   };
   virtual std::vector<Receiver> Receivers() const = 0;
+  // The machine and how the USB reader kept up (its last and worst minute), as lines for a bug report.
+  virtual std::string HostReport() const { return {}; }
+  // openhouse: updates the radio of the device in a slot ("OHDG-.../3") over the air (once it's on);
+  // false if there's no such slot.
+  virtual bool StartRadioUpdate(const std::string& receiver) { (void)receiver; return false; }
+  // openhouse: lets go of a Doorman Dongle ("OHDG-...") for `seconds` so another program has it to itself
+  // (openhouse-updater writing its firmware); 0 takes it back.
+  virtual void HoldDoormanDongle(const std::string& serial, double seconds) { (void)serial; (void)seconds; }
+  // openhouse: the role and repeater status of each Doorman Dongle whose firmware has repeaters.
+  virtual std::vector<DoormanRepeaterStatus> DoormanDongles() const { return {}; }
   // Stores a name on an openhouse slot ("OHDG-.../3"); false if there's no such slot.
   virtual bool SetReceiverName(const std::string& receiver, const std::string& name) = 0;
   // Pairing mode on a receiver for `seconds` (0 leaves it); false if not plugged in.
@@ -316,6 +385,12 @@ class Session {
   // Live USB: starts recording every raw report to this .lhraw (replayable with
   // `lhtool session`), or stops with an empty path. False when there is nothing to record.
   virtual bool SetCapture(const std::string& path) = 0;
+  // Live USB with recentCaptureDir: the last minutes (Options::recentCaptureDir) as a .lhraw at path.
+  virtual bool SaveRecentCapture(const std::string& path, std::string* error) {
+    (void)path;
+    if (error) *error = "no recent capture here";
+    return false;
+  }
   // Index only. Returns true when queued, not a hardware acknowledgement.
   // Replay/disabled devices return false. Frequency 0 selects a default.
   virtual bool Haptic(const std::string& serial, double frequency, double amplitude, double duration) = 0;
@@ -330,6 +405,20 @@ class Session {
   // Bumps on every ResetRoom (readers that hold anything room-relative drop it).
   virtual uint64_t RoomResets() const = 0;
   virtual bool SaveRoom(std::string* error = nullptr) = 0;
+
+  // Base station management over Bluetooth: the latest room's stations (known even while dark), with the
+  // Bluetooth name each was linked to before ("" none), and a new link, kept in the room map.
+  struct KnownBase {
+    std::string serial;          // "LHB-XXXXXXXX"
+    bool lh2 = false;            // false: 1.0, or not known yet
+    std::string bluetoothName;
+  };
+  virtual std::vector<KnownBase> KnownRoomBases() const { return {}; }
+  // Every room's stations ("LHB-XXXXXXXX"), the latest room's or not.
+  virtual std::vector<std::string> AllRoomBases() const { return {}; }
+  virtual void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) {
+    (void)serial; (void)name; (void)id;
+  }
 };
 
 }  // namespace lh

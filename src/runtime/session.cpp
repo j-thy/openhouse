@@ -21,6 +21,7 @@
 #include <sstream>
 #include <thread>
 
+#include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
 #include "device_tracker.hpp"
 #include "index_input.hpp"
@@ -35,6 +36,7 @@
 #include "tracking/disambiguator_sob.hpp"
 #include "tracking/tracked_object.hpp"
 
+#include "common/host_load.hpp"
 #ifdef LH_RUNTIME_USB
 #include "raw_capture.hpp"
 #include "usb_transport.hpp"
@@ -209,6 +211,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::vector<SessionEvent> PollEvents() override;
   void ResetRoom() override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
+  void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
   std::vector<Receiver> Receivers() const override {
     std::vector<Receiver> out;
     if (usb_)
@@ -219,9 +222,40 @@ class SessionImpl final : public Session, public InputSinkBase {
         o.dropsPerSec = r.dropsPerSec; o.rssiDongle = r.rssiDongle; o.rssiDevice = r.rssiDevice;
         o.devicesOnDongle = r.devicesOnDongle;
         o.name = r.name; o.keepsName = r.keepsName;
+        o.firmware = r.firmware; o.radio = r.radio; o.firmwareOld = r.firmwareOld; o.radioOld = r.radioOld;
+        o.viaRepeaterPerSec = r.viaRepeaterPerSec; o.viaRepeaterPercent = r.viaRepeaterPercent;
+        o.lossAlonePercent = r.lossAlonePercent;
+        o.radioIncompatible = r.radioIncompatible; o.update = r.update; o.updateProgress = r.updateProgress;
+        o.updateError = r.updateError;
+        o.diag = r.diag;
+        o.port = r.port;
         out.push_back(o);
       }
     return out;
+  }
+  std::string HostReport() const override {
+    static const std::string description = host::Description();
+    std::string out = "  " + description + "\n";
+#ifdef LH_RUNTIME_USB
+    if (usb_) {
+      const auto line = [](const char* name, const usb::UsbTransport::Health& h) {
+        if (h.seconds == 0) return std::string();
+        char text[512];
+        std::snprintf(text, sizeof text,
+                      "  %s: USB reader paused up to %.0f ms, %llu full reads, decoding up to %.0f ms behind (busy %.0f %%), "
+                      "%llu reports lost; %s\n",
+                      name, h.longestPauseMs, (unsigned long long)h.fullReads, h.decodeLagMs, h.decodeBusyPercent,
+                      (unsigned long long)(h.dropped + h.stale), host::Format(h.load).c_str());
+        return std::string(text);
+      };
+      out += line("last minute", usb_->LastMinute());
+      out += line("worst minute", usb_->WorstMinute());
+    }
+#endif
+    return out;
+  }
+  std::vector<DoormanRepeaterStatus> DoormanDongles() const override {
+    return usb_ ? usb_->DoormanRepeaters() : std::vector<DoormanRepeaterStatus>();
   }
   bool SetCapture(const std::string& path) override {
 #ifdef LH_RUNTIME_USB
@@ -233,8 +267,21 @@ class SessionImpl final : public Session, public InputSinkBase {
     return false;
 #endif
   }
+  bool SaveRecentCapture(const std::string& path, std::string* error) override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) return usb_->SaveRecentCapture(path, error);
+#else
+    (void)path;
+#endif
+    if (error) *error = "no USB devices here";
+    return false;
+  }
   bool SetReceiverName(const std::string& receiver, const std::string& name) override {
     return usb_ && usb_->SetReceiverName(receiver, name);
+  }
+  bool StartRadioUpdate(const std::string& receiver) override { return usb_ && usb_->StartRadioUpdate(receiver); }
+  void HoldDoormanDongle(const std::string& serial, double seconds) override {
+    if (usb_) usb_->HoldDoormanDongle(serial, seconds);
   }
   bool SetPairing(const std::string& receiver, double seconds) override {
     return usb_ && usb_->SetPairing(receiver, int(std::lround(seconds * 1000)));
@@ -245,6 +292,34 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Haptic(const std::string& serial, double frequency, double amplitude, double duration) override;
   bool PowerOff(const std::string& serial) override;
   bool SaveRoom(std::string* error) override;
+  std::vector<KnownBase> KnownRoomBases() const override {
+    std::lock_guard lock(mutex_);
+    std::vector<KnownBase> out;
+    const auto& links = room_.BluetoothLinks();
+    for (const auto& [serial, lh2] : room_.LatestRoomBases()) {
+      KnownBase b;
+      b.serial = BaseName(serial);
+      b.lh2 = lh2;
+      if (const auto l = links.find(serial); l != links.end()) b.bluetoothName = l->second.name;
+      out.push_back(std::move(b));
+    }
+    return out;
+  }
+  std::vector<std::string> AllRoomBases() const override {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> out;
+    for (const uint32_t serial : room_.AllRoomBases()) out.push_back(BaseName(serial));
+    return out;
+  }
+  void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) override {
+    if (serial.size() != 12 || serial.rfind("LHB-", 0) != 0) return;
+    const uint32_t s = uint32_t(std::strtoul(serial.c_str() + 4, nullptr, 16));
+    std::lock_guard lock(mutex_);
+    if (room_.SetBluetooth(s, name, id) && persist_) {
+      std::string err;
+      if (room_.Save(roomPath_, &err)) room_.ClearDirty();
+    }
+  }
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;
@@ -303,6 +378,9 @@ class SessionImpl final : public Session, public InputSinkBase {
     double nextKeyframeCheck = 0;
   };
   std::bitset<sob::kChannels> conflictedChannels_;
+  std::string lh1Conflicts_;   // 1.0 bases sharing a slot or mode, as last logged ("": none)
+  std::map<uint32_t, int> lh1ConflictOf_;   // those bases: their shared channel (BaseStationState::conflict)
+  void CheckLh1Conflicts();
   // The stations run a multi-station round (lhbs): a property of the room, not of one device.
   // One device finding it (or the stations' OOTX saying stock) tells them all, so a device that
   // lost the stations' sync doesn't fall back to the two-base path on its own.
@@ -325,6 +403,14 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool ScoutCovers(const Device& d) const;
   void PushIdentities();
   void TakeKeyframes(Device& d);
+  // Devices' reacquisitions because one base's light kept contradicting the pose from another.
+  // Some, from several devices (or many from one), in a short while: the room has those two
+  // wrong relative to each other, and it never learns better, because devices that keep
+  // reacquiring make no keyframes (a room from SteamVR whose bases no longer agree with the
+  // light: every device lost 1-2 times a second for minutes). The pair's non-origin base, or
+  // the less learned of the two, is relearned.
+  void TakeContradictions(const DeviceId& id, Device& d);
+  std::map<std::pair<uint32_t, uint32_t>, std::deque<std::pair<double, DeviceId>>> contradictions_;
   bool SolveDue() const;
   RoomSolveInput SolveInput();
   void ApplySolve(const RoomSolveOutput& out);
@@ -348,9 +434,17 @@ class SessionImpl final : public Session, public InputSinkBase {
     std::lock_guard lock(mutex_);
     return mixed_;
   }
-  bool HideLostDevices() const override {
+  void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) override {
     std::lock_guard lock(mutex_);
-    return hideLost_;
+    if (policy == channelPolicy_) return;
+    channelPolicy_ = policy;
+#ifdef LH_RUNTIME_USB
+    if (usb_) usb_->SetDoormanChannelPolicy(channelPolicy_);
+#endif
+  }
+  DoormanChannelPolicy DoormanChannelPolicyCurrent() const override {
+    std::lock_guard lock(mutex_);
+    return channelPolicy_;
   }
   bool Enabled(const DeviceId& id) const { return !disabled_.count(id); }
   void CollectLogs(Device* d);
@@ -380,13 +474,14 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool explicitControllers_ = false;
   std::string leftController_, rightController_;
   std::set<std::string> disabled_;
+  std::set<std::string> disableImuDevices_;
   double smoothPosition_ = DeviceTracker::kDefaultSmoothing, smoothRotation_ = DeviceTracker::kDefaultSmoothing;
   bool reportAcceleration_ = true;
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   bool persist_ = false;
   MixedLightOptions mixed_;  // SetMixedLight
+  DoormanChannelPolicy channelPolicy_;  // settings.json "doormanChannels"
   runtime::RotorReference rotorReference_;  // MixedLightOptions::rotorReference
-  bool hideLost_ = false;    // settings.json "hideLostDevices"
   bool mixedActive_ = false;  // mixed_.enabled, and a 2.0 station to sort (UpdateMixedRoom)
   double mixedSince_ = 0;     // when mixedActive_ last changed
   double lastLh2Light_ = -1e300;  // the latest beam word from any device
@@ -410,6 +505,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   double solveInterval_ = 1.0;  // grows while solves stop moving the bases (see ApplySolve)
   std::map<uint32_t, Eigen::Isometry3d> lastSolved_;  // previous solve's bases
   double lastAdvance_ = -1e300;  // room bases gliding to solved poses
+  std::string levelSettledRoom_;   // the room whose settled level was logged
   std::condition_variable solverWake_;
   std::thread solver_;
 #ifdef LH_RUNTIME_USB
@@ -432,6 +528,7 @@ bool SessionImpl::Start(std::string* error) {
   LoadSettings();  // settings.json "mixedLight" into mixed_
   if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
   for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
+  for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
   preinitDir_ = options_.preinitDirectory == "-" ? "" : options_.preinitDirectory.empty() && !replay ? DefaultPreinitDirectory()
                                                                                                     : options_.preinitDirectory;
   LoadPreinit();
@@ -488,6 +585,9 @@ bool SessionImpl::Start(std::string* error) {
     usb::UsbTransportOptions o;
     o.steamLighthouseConfigDir = options_.steamConfigDir;
     o.capturePath = options_.capturePath;
+    o.recentCaptureDir = options_.replayPath.empty() ? options_.recentCaptureDir : std::string();
+    o.radioImageDir = options_.radioImageDir;
+    o.autoRadioUpdate = options_.autoRadioUpdate;
     o.onCommandResult = [this](const usb::DeviceCommandResult& result) {
       // A power-off is rare and worth seeing in the host log whatever happened to it.
       const bool routine = std::string(result.status) == "written" && !result.powerOff;
@@ -504,6 +604,7 @@ bool SessionImpl::Start(std::string* error) {
       Emit(SessionEventType::Log, result.serial, text.str(), routine ? LogLevel::Debug : LogLevel::Info);
     };
     usb_ = std::make_unique<usb::UsbTransport>(this, o);
+    usb_->SetDoormanChannelPolicy(channelPolicy_);
     if (!usb_->Start()) {
       usb_.reset();
       if (error) *error = "no Lighthouse USB devices could be opened (is SteamVR running?)";
@@ -525,7 +626,7 @@ bool SessionImpl::Haptic(const std::string& serial, double frequency, double amp
   std::lock_guard lock(mutex_);
   const auto d = devices_.find(serial);
   if (!running_ || !usb_ || !Enabled(serial) || d == devices_.end() || !d->second.attached ||
-      (d->second.info.role != DeviceRole::Controller && (!d->second.input || d->second.info.IsTundraTracker())) ||
+      (d->second.info.role != DeviceRole::Controller && !d->second.input) ||
       !std::isfinite(frequency) || !std::isfinite(amplitude) || !std::isfinite(duration)) return false;
   usb_->Haptic(serial, frequency, amplitude, duration);
   return true;
@@ -538,8 +639,15 @@ bool SessionImpl::PowerOff(const std::string& serial) {
 #ifdef LH_RUNTIME_USB
   std::lock_guard lock(mutex_);
   const auto d = devices_.find(serial);
-  if (!running_ || !usb_ || !Enabled(serial) || d == devices_.end() || !d->second.attached ||
-      (d->second.info.role != DeviceRole::Controller && d->second.info.role != DeviceRole::Tracker)) return false;
+  // Why not, in the log: a refused power-off otherwise looks the same whatever the cause.
+  const char* why = !running_ ? "not running" : !usb_ ? "no USB (a replay)" : !Enabled(serial) ? "disabled"
+                    : d == devices_.end() ? "unknown device" : !d->second.attached ? "not attached"
+                    : d->second.info.role != DeviceRole::Controller && d->second.info.role != DeviceRole::Tracker ? "not a controller or tracker"
+                    : nullptr;
+  if (why) {
+    Emit(SessionEventType::Log, serial, "power-off " + serial + " refused: " + why, LogLevel::Info);
+    return false;
+  }
   usb_->PowerOff(serial);
   return true;
 #else
@@ -652,14 +760,22 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   d.preinitConnected = false;
   d.info.serial = id;
   d.lastData = now_;
+  // A device that (re)connects starts in its default light mode: the mode is chosen and sent again, here and
+  // not only with its first IMU sample. A Shiftall FlipVR on a Doorman Dongle sends nothing, IMU included,
+  // until the host's mode and verbosity reach it (as on a cable), so it waited for us and we for its IMU.
+  d.lightMode = -1;
   if (config.empty() || (wasAttached && d.tracker && d.info.configJson == config)) {
-    if (d.tracker) Emit(SessionEventType::DeviceConnected, id, id + " connected");
+    if (d.tracker) {
+      Emit(SessionEventType::DeviceConnected, id, id + " connected");
+      UpdateLightMode(id, d);
+    }
     return;
   }
   // A radio reconnect is a new timestamp/protocol epoch, even when the device
   // JSON is identical; never take the duplicate-attach shortcut above for it.
   Emit(SessionEventType::Log, id, id + (wasAttached ? ": reattached with a new radio epoch" : ": attached"));
   if (SetUpDevice(id, config) && !configJson.empty()) UpdatePreinit(id, configJson);
+  if (d.tracker) UpdateLightMode(id, d);
 }
 
 bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
@@ -687,6 +803,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.info.resourceRoot = j.value("resource_root", "");
     d.info.inputProfile = j.value("input_profile", "");
     d.info.registeredType = j.value("registered_device_type", "");
+    d.info.configSerial = j.value("device_serial_number", "");
     d.info.controllerRole = j.value("tracked_controller_role", "");
     if (const auto r = roles_.find(id); r != roles_.end() && d.info.role != DeviceRole::Hmd) {
       // settings.json "roles": the values of tracked_controller_role.
@@ -740,6 +857,10 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
     d.tracker->SetReportAcceleration(reportAcceleration_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+    if (disableImuDevices_.count(id)) {
+      d.tracker->SetImuDisabled(true);
+      Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
+    }
     StartMixedLight(d);
     models_[id] = d.tracker->ImuModel();
     for (const auto& [serial, b] : bases_)
@@ -747,7 +868,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
     d.multiLayout = roomMulti_;
     PushIdentities();
-    // HTC tracker inputs and the Tundra power button use the wand's button bits.
+    // HTC and Tundra tracker inputs (their expansion pins and power button) use the wand's button bits.
     const bool htc = d.info.manufacturer.empty() || Lower(d.info.manufacturer) == "htc";
     if (d.info.role == DeviceRole::Controller) d.input.emplace(d.info.controllerType);
     else if (d.info.role == DeviceRole::Tracker && (htc || d.info.IsTundraTracker()))
@@ -1167,7 +1288,16 @@ void SessionImpl::OnBattery(const DeviceId& id, const BatteryReport& b) {
 }
 
 void SessionImpl::Process(const DeviceId& id, Device& d) {
-  if (now_ - lastAdvance_ >= 0.01) { lastAdvance_ = now_; room_.Advance(now_); }
+  if (now_ - lastAdvance_ >= 0.01) {
+    lastAdvance_ = now_;
+    room_.Advance(now_);
+    // Once per room: its level is in (what SteamVR's frame is levelled to, RawAlignment).
+    const Room* room = room_.Active();
+    if (room && room->id != levelSettledRoom_ && room_.LevelSettled()) {
+      levelSettledRoom_ = room->id;
+      Emit(SessionEventType::Log, "", "room " + room->id + ": level settled");
+    }
+  }
   std::vector<std::pair<BaseConfig, BaseDynamicState>> decoded;
   BaseConfig config;
   BaseDynamicState dynamic;
@@ -1182,9 +1312,11 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   }
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
+  room_.SetClock(now_);
   d.tracker->Process();
   ShareMultiLayout(id, d);
   TakeKeyframes(d);
+  TakeContradictions(id, d);
   CollectLogs(&d);
   const auto out = d.tracker->Output();
   if (out.state != d.lastState) {
@@ -1219,7 +1351,9 @@ void SessionImpl::ObserveBaseConfig(const DeviceId& id, const BaseConfig& config
   base.config = config;
   base.dynamic = dynamic;
   base.seen = true;
+  if (!dynamic.cached) base.heardAt = now_;
   if (ch >= 0 && !dynamic.cached) base.channelObservedAt = now_;
+  if (ch < 0) CheckLh1Conflicts();
   if (newChannel) PushIdentities();
   if (!wasConflicted && !room_.Conflicted(config.serial)) ApplyBaseCalibration(base);
   if (first) {
@@ -1245,6 +1379,32 @@ void SessionImpl::ShareMultiLayout(const DeviceId& id, Device& d) {
                                       ": told every device");
   for (auto& [otherId, other] : devices_)
     if (other.tracker && &other != &d) { other.tracker->Source().SetMultiLayout(mine); other.multiLayout = mine; }
+}
+
+void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
+  constexpr double kWindow = 5, kCooldown = 60;  // s: in a burst (a wrong room), not now and then (fast motion)
+  constexpr size_t kFromSeveral = 3, kFromOne = 6;
+  for (const auto& [primary, alt] : d.tracker->TakeContradictions()) {
+    const RoomBase* p = room_.Base(primary);
+    const RoomBase* a = room_.Base(alt);
+    if (!p || !a || p->relearn || a->relearn) continue;
+    auto& seen = contradictions_[std::minmax(primary, alt)];
+    seen.emplace_back(now_, id);
+    while (!seen.empty() && now_ - seen.front().first > kWindow) seen.pop_front();
+    std::set<DeviceId> devices;
+    for (const auto& [t, device] : seen) devices.insert(device);
+    if (seen.size() < kFromOne && (devices.size() < 2 || seen.size() < kFromSeveral)) continue;
+    uint32_t target;
+    if (p->origin || a->origin) target = p->origin ? alt : primary;   // the room keeps its origin (SteamVR's, with its rooms)
+    else target = std::max(p->observations, p->storedObservations) <= std::max(a->observations, a->storedObservations) ? primary : alt;
+    if (const auto c = lightCooldown_.find(target); c != lightCooldown_.end() && now_ < c->second) continue;
+    char why[200];
+    std::snprintf(why, sizeof why, "its light and base %08X's keep contradicting each other: %zu reacquisitions by %zu device(s) in %.0f s",
+                  target == primary ? alt : primary, seen.size(), devices.size(), now_ - seen.front().first);
+    room_.Bump(target, why);
+    lightCooldown_[target] = now_ + kCooldown;
+    seen.clear();
+  }
 }
 
 void SessionImpl::TakeKeyframes(Device& d) {
@@ -1517,6 +1677,47 @@ void SessionImpl::SolverMain() {
   }
 }
 
+// 1.0 base stations that sweep at the same time: two on one slot of the multi-station firmware, or two stock ones in
+// one mode (A, B or C). Their sweeps land on top of each other wherever both are seen, and the room learns a base
+// placed wrong (a user's: half a metre and ~16 deg off, devices relying on it flew off when occluded). Only bases
+// heard in the last 20 s: one turned off doesn't count.
+void SessionImpl::CheckLh1Conflicts() {
+  constexpr double kHeardWithin = 20;
+  std::map<int, std::vector<uint32_t>> byKey;   // slot 0-3 as 100+slot, mode 1-3 as itself
+  for (const auto& [serial, b] : bases_) {
+    if (!b.seen || b.dynamic.sobChannel >= 0 || b.heardAt < 0 || now_ - b.heardAt > kHeardWithin) continue;
+    const int key = b.dynamic.multiSlot >= 0 ? 100 + b.dynamic.multiSlot : b.dynamic.mode >= 1 && b.dynamic.mode <= 3 ? b.dynamic.mode : -1;
+    if (key >= 0) byKey[key].push_back(serial);
+  }
+  std::map<uint32_t, int> conflictOf;
+  for (const auto& [key, serials] : byKey)
+    if (serials.size() >= 2)
+      for (uint32_t s : serials) conflictOf[s] = key >= 100 ? key - 100 : key - 1;
+  lh1ConflictOf_ = std::move(conflictOf);
+  std::string text;
+  // the multi-station firmware set for N stations, with more than N on: one of them has to share a slot
+  int multiOn = 0, multiN = 0;
+  for (const auto& [key, serials] : byKey)
+    if (key >= 100) multiOn += int(serials.size());
+  for (const auto& [serial, b] : bases_)
+    if (b.dynamic.multiSlot >= 0 && b.heardAt >= 0 && now_ - b.heardAt <= kHeardWithin) multiN = std::max(multiN, b.dynamic.multiN);
+  if (multiN > 0 && multiOn > multiN)
+    text = std::to_string(multiOn) + " base stations on, set for " + std::to_string(multiN);
+  for (const auto& [key, serials] : byKey) {
+    if (serials.size() < 2) continue;
+    std::string names;
+    for (uint32_t s : serials) names += (names.empty() ? "" : " and ") + BaseName(s);
+    const std::string where = key >= 100 ? "channel " + std::to_string(key - 99) : std::string("mode ") + "ABC"[key - 1];
+    text += (text.empty() ? "" : "; ") + where + ": " + names;
+  }
+  if (text == lh1Conflicts_) return;
+  lh1Conflicts_ = text;
+  if (text.empty()) Emit(SessionEventType::Log, "", "Lighthouse 1.0 channel conflict cleared");
+  else Emit(SessionEventType::Log, "",
+            "Lighthouse 1.0 channel conflict (" + text + "): these base stations sweep at the same time and spoil each "
+            "other's light. Give each its own channel, then reset the room if its map is wrong.", LogLevel::Warn);
+}
+
 void SessionImpl::PushIdentities() {
   std::vector<tdm::TdmDisambiguator::Identity> all;
   for (const auto& [serial, id] : identities_) all.push_back(id);
@@ -1608,12 +1809,14 @@ SessionSnapshot SessionImpl::Snapshot() const {
   snap.roomRevision = room_.Revision();
   if (const Room* room = room_.Active()) snap.roomId = room->id;
   snap.originEpoch = room_.OriginEpoch();
+  snap.levelSettled = room_.LevelSettled();
   for (const auto& [id, d] : devices_) {
     if (!d.tracker) continue;  // receivers / devices without a usable tracking config
     DeviceState s;
     s.info = d.info;
     s.info.connected = d.preinitConnected || (d.attached && now_ - d.lastData < 1.0);
     s.info.enabled = Enabled(id);
+    s.info.imuDisabled = disableImuDevices_.count(id) > 0;
     s.pose = MakePose(d);
     if (!s.info.connected || !s.info.enabled || d.preinitConnected) {
       s.pose.state = TrackingState::Disconnected;
@@ -1637,6 +1840,9 @@ SessionSnapshot SessionImpl::Snapshot() const {
     else if (b.dynamic.multiSlot >= 0) s.channel = std::to_string(b.dynamic.multiSlot + 1);
     else if (b.dynamic.mode >= 1 && b.dynamic.mode <= 3) s.channel = std::string(1, "Abc"[b.dynamic.mode - 1]);
     s.faults = b.dynamic.faults;
+    if (const auto c = lh1ConflictOf_.find(serial); c != lh1ConflictOf_.end()) s.conflict = c->second;
+    else if (b.dynamic.sobChannel >= 0 && b.dynamic.sobChannel < sob::kChannels && conflictedChannels_[size_t(b.dynamic.sobChannel)])
+      s.conflict = b.dynamic.sobChannel;
   }
   for (const auto& rb : room_.Bases()) {
     auto& s = bases[rb.serial];
@@ -1791,6 +1997,7 @@ void SessionImpl::LoadSettings() {
       explicitControllers_ = true;
     }
     for (const auto& serial : j.value("disabledDevices", std::vector<std::string>{})) disabled_.insert(serial);
+    for (const auto& serial : j.value("disableImuDevices", std::vector<std::string>{})) disableImuDevices_.insert(serial);
     if (j.contains("mixedLight")) {
       // 1.0 and 2.0 base stations together: true/false, or
       // {"enabled": true, "controllers": true, "trackers": true, "scout": true, "preferLh2": false,
@@ -1817,10 +2024,7 @@ void SessionImpl::LoadSettings() {
       }
       mixed_ = o;
     }
-    if (j.contains("hideLostDevices")) {
-      if (!j.at("hideLostDevices").is_boolean()) throw std::runtime_error("hideLostDevices must be true or false");
-      hideLost_ = j.at("hideLostDevices").get<bool>();
-    }
+    channelPolicy_ = doorman_channels::ParsePolicy(j);
     if (j.contains("roles")) {
       // {"LHR-...": "left_hand" | "right_hand" | "generic_tracker"}, per device; the rest
       // follow their config's tracked_controller_role.
@@ -1962,6 +2166,8 @@ void SessionImpl::SaveSettings() {
       if (in) j = json::parse(in);
     }
     j["disabledDevices"] = std::vector<std::string>(disabled_.begin(), disabled_.end());
+    if (!disableImuDevices_.empty() || j.contains("disableImuDevices"))
+      j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
     const std::filesystem::path target(settingsPath_);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = settingsPath_ + ".tmp";
@@ -1976,6 +2182,21 @@ void SessionImpl::SaveSettings() {
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, "", "saving settings " + settingsPath_ + ": " + e.what());
   }
+}
+
+void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled) {
+  std::lock_guard lock(mutex_);
+  if ((disableImuDevices_.count(serial) > 0) == disabled) return;
+  if (disabled) disableImuDevices_.insert(serial);
+  else disableImuDevices_.erase(serial);
+  if (auto found = devices_.find(serial); found != devices_.end() && found->second.tracker) {
+    // A fresh filter: IMU biases and gravity learned with the IMU on (or frozen without it) don't carry over.
+    found->second.tracker->SetImuDisabled(disabled);
+    found->second.tracker->Restart();
+    found->second.lastState = TrackingState::Disconnected;
+  }
+  Emit(SessionEventType::Log, serial, serial + (disabled ? ": IMU disabled (optical-only)" : ": IMU enabled"), LogLevel::Info);
+  SaveSettings();
 }
 
 void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
@@ -1996,6 +2217,10 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
       d.tracker->SetReportAcceleration(reportAcceleration_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+      if (disableImuDevices_.count(serial)) {
+        d.tracker->SetImuDisabled(true);
+        Emit(SessionEventType::Log, serial, serial + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
+      }
       StartMixedLight(d);
       for (const auto& [base, b] : bases_)
         if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
@@ -2034,6 +2259,10 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
     d.tracker->SetReportAcceleration(reportAcceleration_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+    if (disableImuDevices_.count(id)) {
+      d.tracker->SetImuDisabled(true);
+      Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
+    }
     StartMixedLight(d);
     for (const auto& [base, b] : bases_)
       if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);

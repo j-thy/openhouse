@@ -1,6 +1,7 @@
 #include "shortcuts.hpp"
 
 #include <cstdlib>
+#include <fstream>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -44,13 +45,18 @@ bool Write(const fs::path& folder, const Shortcut& s) {
 }
 #else
 // Every id an install may have made: removed on uninstall, and when an install no longer has it.
-const char* const kIds[] = {"openhouse", "doorman-dongle-manager"};
+const char* const kIds[] = {"openhouse", "doorman-dongle-manager", "updater", "update-check", "installer"};
 
 fs::path Folder() {
   const char* xdg = std::getenv("XDG_DATA_HOME");
   return (xdg && *xdg ? Path(xdg) : HomeDirectory() / ".local" / "share") / "applications";
 }
-fs::path File(const fs::path& folder, const std::string& id) { return folder / ("openhouse-" + id + ".desktop"); }
+// Named as each window's app id (lh::ui::DesktopIdentity) and the Nix package's entries, so Wayland finds
+// the icon: "openhouse", "doorman-dongle-manager", "openhouse-installer".
+std::string AppId(const std::string& id) { return id == "openhouse" || id == "doorman-dongle-manager" ? id : "openhouse-" + id; }
+fs::path File(const fs::path& folder, const std::string& id) { return folder / (AppId(id) + ".desktop"); }
+// Before 1.0.5 every entry was openhouse-<id>.desktop: removed with the others.
+fs::path OldFile(const fs::path& folder, const std::string& id) { return folder / ("openhouse-" + id + ".desktop"); }
 
 // An Exec argument: quoted, with the characters the spec reserves inside quotes escaped (and the
 // backslash doubled again for the key's own escapes).
@@ -67,8 +73,10 @@ std::string Arg(const std::string& a) {
 bool Write(const fs::path& folder, const Shortcut& s) {
   std::string d = "[Desktop Entry]\nType=Application\nName=" + s.name + "\nComment=" + s.comment +
                   "\nExec=" + Arg(Utf8(s.exe)) + "\nPath=" + Utf8(s.exe.parent_path()) +
-                  "\nIcon=" + (s.icon.empty() ? std::string("input-gaming") : Utf8(s.icon)) + "\nTerminal=false\nCategories=Utility;\n";
-  if (!s.xrPluginArgs.empty()) {
+                  "\nIcon=" + (s.icon.empty() ? std::string("input-gaming") : Utf8(s.icon)) + "\nStartupWMClass=" + AppId(s.id) +
+                  "\nTerminal=false\nCategories=Utility;\n";
+  if (s.hidden) d += "NoDisplay=true\n";
+  if (s.xrPlugin || !s.xrPluginArgs.empty()) {
     d += "X-XR-Plugin=true\nX-XR-Plugin-Exec=" + Arg(Utf8(s.exe));
     for (const auto& a : s.xrPluginArgs) d += " " + Arg(a);
     d += "\nX-XR-Plugin-Execution-Time=after-start\n";
@@ -86,7 +94,7 @@ void RemoveAll(const fs::path& folder) {
   std::error_code ec;
   fs::remove_all(folder, ec);  // only ours are in it
 #else
-  for (const char* id : kIds) RemoveFile(File(folder, id));
+  for (const char* id : kIds) { RemoveFile(File(folder, id)); RemoveFile(OldFile(folder, id)); }
 #endif
 }
 
@@ -110,9 +118,95 @@ std::string InstallShortcuts(const std::vector<Shortcut>& shortcuts) {
   return failed;
 }
 
+fs::path ShortcutFile(const std::string& id) {
+#ifdef _WIN32
+  (void)id;
+  return {};
+#else
+  return File(Folder(), id);
+#endif
+}
+
+fs::path OldShortcutFile(const std::string& id) {
+#ifdef _WIN32
+  (void)id;
+  return {};
+#else
+  return OldFile(Folder(), id);
+#endif
+}
+
 void RemoveShortcuts() {
   const fs::path folder = Folder();
   if (!folder.empty()) RemoveAll(folder);
 }
+
+#ifdef _WIN32
+namespace {
+bool SetValue(HKEY key, const wchar_t* sub, const wchar_t* name, const std::wstring& value) {
+  HKEY k;
+  if (RegCreateKeyExW(key, sub, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+  const bool ok = RegSetValueExW(k, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                                 DWORD((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+  RegCloseKey(k);
+  return ok;
+}
+}  // namespace
+
+bool InstallUrlHandler(const fs::path& installer) {
+  const wchar_t* root = L"Software\\Classes\\openhouse";
+  return SetValue(HKEY_CURRENT_USER, root, nullptr, L"URL:openhouse") &&
+         SetValue(HKEY_CURRENT_USER, root, L"URL Protocol", L"") &&
+         SetValue(HKEY_CURRENT_USER, L"Software\\Classes\\openhouse\\shell\\open\\command", nullptr,
+                  L"\"" + installer.wstring() + L"\" --url \"%1\"");
+}
+
+void RemoveUrlHandler() { RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\openhouse"); }
+#else
+namespace {
+const char* kUrlEntry = "openhouse-url.desktop";
+// mimeapps.list's [Default Applications] with ours for x-scheme-handler/openhouse (add: true) or without it.
+void SetDefault(bool add) {
+  const char* xdg = std::getenv("XDG_CONFIG_HOME");
+  const fs::path file = (xdg && *xdg ? Path(xdg) : HomeDirectory() / ".config") / "mimeapps.list";
+  std::ifstream in(file);
+  std::string line, out, section;
+  bool done = false;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line[0] == '[') {
+      if (add && section == "[Default Applications]" && !done) { out += std::string("x-scheme-handler/openhouse=") + kUrlEntry + "\n"; done = true; }
+      section = line;
+    } else if (line.rfind("x-scheme-handler/openhouse=", 0) == 0) {
+      continue;
+    }
+    out += line + "\n";
+  }
+  if (add && !done) {
+    if (section != "[Default Applications]") out += "[Default Applications]\n";
+    out += std::string("x-scheme-handler/openhouse=") + kUrlEntry + "\n";
+  }
+  in.close();
+  std::error_code ec;
+  fs::create_directories(file.parent_path(), ec);
+  WriteFileAtomic(file, out);
+}
+}  // namespace
+
+bool InstallUrlHandler(const fs::path& installer) {
+  const std::string d = "[Desktop Entry]\nType=Application\nName=openhouse\nExec=" + Arg(Utf8(installer)) +
+                        " --url %u\nMimeType=x-scheme-handler/openhouse;\nNoDisplay=true\nTerminal=false\n";
+  const fs::path folder = Folder();
+  std::error_code ec;
+  fs::create_directories(folder, ec);
+  if (!WriteFileAtomic(folder / kUrlEntry, d)) return false;
+  SetDefault(true);
+  return true;
+}
+
+void RemoveUrlHandler() {
+  RemoveFile(Folder() / kUrlEntry);
+  SetDefault(false);
+}
+#endif
 
 }  // namespace openhouse::installer

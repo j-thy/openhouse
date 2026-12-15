@@ -5,11 +5,29 @@ nRF52840 Dongle (PCA10059 or compatible), tinyusb, polled main loop (no radio in
 joining/pairing, hopping, go-back-N, codec), `src/usb_descriptors.c`, `src/dongle.h` (`DONGLE_FW_VERSION`,
 VID/PID 6767:0727, command numbers).
 
+## Boards (`doorman/boards/*.json`)
+
+One file per build; the file name is the board name. `doorman/tools/boards.py` turns them into
+`build/board_<name>.h` (passed with `-include`: BOARD_ID, DONGLE_PRODUCT, LED, FEM, REGOUT0, PAIR_PAGE,
+GPREGRET values), `build/boards.mk` (which boards to build, chip and layout) and the apps' table
+`src/common/doorman_boards.hpp` (checked in; CI runs `check-cpp`). Left-out fields take defaults.
+The flash layout follows from the fields: `valve` for the Index and NekoVR radios, `833_uf2` for an nRF52833, `sd` with a
+SoftDevice, else `std`. Ids 0-4 are openhouse's own boards (their own installer tiles); higher ids are listed
+under Other Dongles. A board with and without a SoftDevice shares one id (two files).
+How to add one: `doorman/boards/ADDING_DEVICES.md`. `make check-nrf52833` builds only the nRF52833 boards.
+
+## Packages: one zip per board
+
+`make` also writes `build/zips/<board>.zip` (`boards.py zip`): board.json (the board, the firmware version),
+the install image (install.uf2 or install.hex; image.bin, the stub image, for the Valve radios), bank-a.bin and bank-b.bin.
+`scripts/stage-firmwares.py` puts them in `firmwares/dongle/`. CI's firmware job builds `firmwares/` once and
+the Linux and Windows jobs package that (OPENHOUSE_FIRMWARES); `scripts/build-all.sh` does the same locally.
+
 ## Two builds (same code, different flash base)
 
 | UF2 | For | App base | RAM |
 |---|---|---|---|
-| `doorman_dongle_sd.uf2` | dongles whose UF2 bootloader sits on Nordic's MBR/SoftDevice (the usual Adafruit-style bootloader) | 0x26000 (`ld/app_sd.ld`) | from 0x20003400 (SoftDevice RAM untouched) |
+| `doorman_dongle_sd.uf2` | dongles whose UF2 bootloader sits on Nordic's MBR/SoftDevice (the usual Adafruit-style bootloader) | 0x27000 (`ld/stub_sd.ld`); the installer adds a jump at the SoftDevice's own end (any version) | from 0x20003400 (SoftDevice RAM untouched) |
 | `doorman_dongle_nosd.uf2` | UF2 bootloader without SoftDevice | 0x1000 (`ld/app_nosd.ld`) | from 0x20000000 |
 
 Info (cmd 0x01) reports which variant is running, whether the SoftDevice magic is still in flash and
@@ -49,8 +67,13 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 ## USB name, control path, hang detector (0x0019-0x001B)
 
 * Product string names the board: "Doorman Dongle Pro Micro" (sd/nosd UF2), "Doorman Dongle Holyiot",
-  "Doorman Dongle PCA10059". Host code (driver, dongle manager, `dongle.py`) matches the
-  "Doorman Dongle" prefix.
+  "Doorman Dongle PCA10059". The driver (`doorman_dongle.cpp`) and `dongle.py` match the
+  "Doorman " prefix and the dongle manager matches `6767:0727` only, so the Index and NekoVR radio builds
+  ("Doorman Valve Index Radio", "Doorman NekoVR Radio") are found too;
+  `dongle.py`'s commands that rewrite its firmware or can drop it into a bootloader (flash, dfu, bank-update,
+  crash-test) take only "Doorman Dongle", and say so when the device asked for is a radio.
+  The driver also takes a dongle whose product string is empty (`doorman_dongle.cpp:130`); `dongle.py`
+  doesn't (none seen yet).
 * Commands also work over the control endpoint: a feature SET_REPORT carries the command (as the OUT
   report does), a feature GET_REPORT on interface 0 returns the last reply. Kept on purpose: a dongle
   whose interrupt endpoints don't get through (seen behind one USB hub: control worked, interrupt
@@ -60,6 +83,38 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 * Hang detector: SysTick (highest priority) checks a heartbeat stamped by the main loop and
   usb_service(); stale for 2 s, it records the stuck pc/lr as crash type 6 ("hang") and resets. The boot
   after a hang runs in safe mode (no radio, USB only; cmd 0x01 byte 58) until a power cycle.
+
+## Local tinyusb change: EP0 after a misread SETUP (openhouse #158)
+
+* `third_party/tinyusb/src/portable/nordic/nrf5x/dcd_nrf5x.c` carries a local change, marked `doorman:` and
+  listed in `third_party/VERSIONS.txt`. Without it, dongles wedged: EP0 OUT stayed armed for a data stage that
+  never came, so every later control-IN status stage failed `TU_ASSERT(!xfer->started)` and string requests
+  timed out (5 s each) until a reset, while the HID endpoints kept working. This fits a GET_DESCRIPTOR whose
+  direction bit read as OUT during an OUT EasyDMA (tinyusb #4060); 0.17's usbd doesn't check that bit.
+* The change: wait (bounded) for a running EasyDMA's END before reading SETUP (tinyusb #4164); a new SETUP
+  retires EP0 OUT; the status stage and EP0DATADONE use the direction captured with the SETUP; an OUT END for
+  a retired transfer skips that endpoint (tinyusb #4059).
+* Updating tinyusb: drop the change once the new version has #4164 (merged after 0.21.0); otherwise carry it
+  over, or the wedge comes back with nothing in the diff to explain it.
+
+## TinyUSB's asserts are counted (0x0056)
+
+* `src/tusb_config.h` defines `TU_ASSERT` (TinyUSB's `tusb_verify.h` only defines it when it isn't), so a failed
+  assert counts and keeps its `__LINE__` instead of returning silently (read with CMD_STATS, `protocol.md`). It's
+  app-side: no change to TinyUSB itself. The driver logs `usb: asserts N (last line L), ...`.
+* Line numbers are unique across the TinyUSB files built, so the line names the site. The ones that matter:
+  | line | file | meaning |
+  |---|---|---|
+  | 346 | `device/usbd.c` | `queue_event`: event queue full (16), an event dropped (tinyusb's task starved: see the gap in bytes 36-37) |
+  | 1322 | `device/usbd.c` | `usbd_edpt_xfer` on a busy endpoint |
+  | 402 | `class/hid/hid_device.c` | HID OUT not re-armed after a report |
+  | 439 | `portable/nordic/nrf5x/dcd_nrf5x.c` | a DMA started on an endpoint already started |
+* Telling a closed dongle's cases apart in a log: assert line 346 with `dma defers` rising is tinyusb #4059; an
+  unasked `usb:` line (`last command 2.0 s ago`, then 4, 8 ...) with no new assert and `up` still counting is OUT
+  stuck with TinyUSB healthy (the host side, or the DCD); nothing after `a read failed`, then a boot line with a
+  small `up`, is a reset. A dongle opened with OUT already stuck (no info reply) logs the unasked lines only after its
+  first `a write failed`, and the next can take as long as the dongle has already been stuck.
+* Updating TinyUSB: these lines move. Update this table with it (`grep -n TU_ASSERT` over the files in the Makefile).
 
 ## Kuroshin dongle (nRF52840, Nordic SDK open USB bootloader)
 
@@ -74,21 +129,37 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 
 ## Two-bank layout and self-update (0x0020, every board)
 
-* Flash: a boot stub at the app start (0x1000; 0x26000 for the Pro Micro "sd" build), with bank A's image
+* Flash: a boot stub at the app start (0x1000; 0x27000 for the "sd" build, above any SoftDevice that fits: the installer reads the installed one's end from CURRENT.UF2, word 0x3008, and puts a copy of the stub's vector table there), with bank A's image
   as payload; then bank A and bank B, each a 4 KB header page + image (`src/banks.h`):
   "std" A 0x10000 / B 0x70000 (0x60000 each), "sd" A 0x30000 / B 0x8E000 (0x5E000 each, to the pairing
-  page). Header: magic "OHBK", sequence, size, CRC32, origin (CRC of the stub payload the chain started from).
+  page). nRF52833: "833_uf2" A 0x10000 / B 0x30000 (0x20000 each), "833_sd" (S140 7.3.0, the stub
+  at 0x27000) A 0x32000 / B 0x48000 (0x16000 each, to 0x5E000, below the pairing page 0x5F000). "valve" (the Index and
+  NekoVR radios, Valve's bootloader; index-radio.md) stub at 0x26000, A 0x40000 / B 0x88000 (0x48000 each, to 0xD0000). Header: magic "OHBK", sequence, size, CRC32, origin (CRC of the stub payload the chain started from).
 * The stub boots the valid bank with the highest sequence. With no valid bank, or when the newest bank's
   origin isn't its payload (a bootloader just installed a new one), it installs its payload into bank A
   first (sequence + 1). So a bootloader flash always takes effect (rescue, downgrade).
+* The payload is bank A's image packed (`src/lz_unpack.h`, `tools/lzpack.py`; about 89 %; deflate,
+  `src/inflate.h`, `lzpack.py --deflate`, about 78 %, on the "std" and "833_uf2" boards). Where it sits: in bank
+  B's place on "sd" / "833_sd"; past bank B (0xD0000 / 0x50000, below the pairing page) on UF2 boards of "std" /
+  "833_uf2", which no update writes; beside the stub on Nordic DFU boards (their bootloader writes one image from
+  the app start) and the Valve radios. `boards.py` picks it (`stub_<board>`, `pack_<board>`); signed builds need
+  the room (the signature and link-key code, ~6 KB packed). `doorman/test/stub_emu.py` runs every board's install
+  image in Unicorn, `doorman/test/inflate_test.py` fuzzes inflate against zlib. The stub unpacks it straight into bank A and writes the
+  header only once the CRC the payload names matches. Every build unpacks each payload again on the host with
+  the stub's own code (`tools/lzcheck.c`) and fails if it isn't the bank image byte for byte. Only install
+  images changed: bank images and self-updates are as before, and a dongle keeps its stub until a bootloader
+  installs another, so dongles installed before this need nothing.
+* The firmware is built with LTO; functions only called from inline asm (`crash_entry`, `systick_c`) are
+  marked `used`, or LTO drops them. `link.c`'s `#pragma GCC optimize("O2")` still holds under LTO (GCC 14:
+  `decode_step` 3.9 KB with it, 1.2 KB without).
 * Self-update (no bootloader): 0x40 [size][crc] erases the other bank (header page first), 0x41
   [offset][n][bytes] writes into it, 0x42 checks the CRC, writes the header (sequence + 1, origin copied)
   and restarts. A failed or interrupted update leaves the running bank as it was. `dongle.py bank-update`,
   the dongle manager's Update button and the installer do this; the bootloader is only for a first
   install or a rescue.
 * Build outputs: `doorman_dongle_<board>.hex/.uf2` (stub + payload, for bootloaders) and
-  `doorman_dongle_<board>_a.bin / _b.bin` (bank images); packages: `firmwares/dongle/bank/<board>-a.bin`.
-  Boards: sd, nosd, holyiot, pca10059, kuroshin. cmd 0x01 byte 59: the running bank (1 A, 2 B).
+  `doorman_dongle_<board>_a.bin / _b.bin` (bank images), packed into the board's zip.
+  cmd 0x01 byte 59: the running bank (1 A, 2 B).
 * Verified 2026-11-21: Pro Micro (sd) converted through UF2, two bank updates both ways, a bootloader
   flash of a different build won over the banks and a second one brought the first back; Kuroshin bank
   updates both ways; an update interrupted after the erase and half the writes left the old bank running.

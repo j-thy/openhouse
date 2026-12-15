@@ -7,7 +7,9 @@ Source of truth: `doorman/common/doorman_link.h` (air format, constants) and
 ## Air
 
 * Nordic proprietary **2 Mbit**: 8-bit preamble, 4+1 byte address, 8-bit length, CRC16
-  (0x11021, init 0xFFFF), no whitening.
+  (0x11021, init 0xFFFF), no whitening. Index-family radios (0x6A000034) send a 16-bit preamble, and the dongle
+  (0x0050) polls them with one: ~4 points less loss at the edge of range (64 -> 60 %), the same up close. Every
+  nRF52 receiver takes both lengths (all four mixes measured), so older dongles, radios and repeaters are fine.
 * **The dongle leads.** 8 slots per dongle (firmware 0x000C; 6 before). Each cycle polls every
   paired, connected slot once, all on one channel: the k-th at `cycle_start + k * slot_us`. The
   plan is rebuilt every cycle from the connected slots, so a paired device that's off costs no
@@ -38,6 +40,33 @@ Source of truth: `doorman/common/doorman_link.h` (air format, constants) and
     hopping on the old one, so while a slot misses polls the dongle polls it where that rule puts it,
     from what it sent in the device's last two answered POLLs (in turn with the cycle's own channel,
     within 1 s). Without it, such a device was lost for up to ~1 s, or rejoined. Cmd 0x32.
+  * Home (cmd 0x36, RAM only, default all 16): the channels a dongle may hop on, at least 4
+    (5 before 0x003A, 8 before 0x0030); bit k
+    is hop channel k, 2404 + 5k MHz (0x00FF = 2404-2439 MHz, 0xFF00 = 2444-2479 MHz).
+    Every dongle steps through its channels in the same order, so two dongles side by side whose
+    cycles drift slowly against each other sit on the same channel for many cycles in a row and
+    lose polls in runs. On disjoint homes (0x00FF / 0xFF00) they don't hop on the same channel.
+    Two exceptions: the join channel (2480 MHz) stays shared, and for up to 1 s after a home
+    change ghost-follow may still poll a device that missed the change on a channel of its old
+    mask. Devices follow a home through the mask (any radio).
+    Adaptive hopping inside a home (any home but 0xFFFF, a 15-channel one too): a new home starts
+    with all its channels on and a fresh 2 s round. A channel is bad when it loses more than the
+    typical channel (the lower median of the home's channels in use) + 8 points. Bad channels go
+    worst first down to 4 on; below that (to 3) only one losing at least twice the typical loss.
+    Two limits:
+    - With more than half of the channels in use lossy, the typical channel is a lossy one itself:
+      then no channel is far enough above it, or the typical loss is 20 % or more (the "loss
+      everywhere" rule, as on all 16), and nothing is dropped. Example: Wi-Fi on channels 1 and 6
+      covers 7 of 0x00FF's 8 channels, and that dongle keeps hopping on all 8. On all 16 it would
+      still have the upper channels to hop on.
+    - One 2 s round takes 8 channels down to 4 at most; 3 needs another round.
+    Back to all 16: at least 8 on at once; strikes and time-outs carry over. A dongle never leaves
+    its home, so pick homes from channels that are clean where the dongles are (`dongle.py scan`,
+    then `dongle.py channels` for the loss per channel once it runs).
+    The driver sets homes itself (src/transport/usb/doorman_homes.cpp): only dongles carrying a device
+    share the channels out (one: all 16, two: 8 + 8, three: 5 + 5 + 6, four: 4 each), and from their 0x27 reports a
+    dongle left with fewer than 4 good channels takes a good spare from the one with the most, giving
+    back its worst (one swap per 30 s at most). Told again on every open.
 * Reliability:
   * Uplink: go-back-N, window 2, 3-bit seq; the POLL carries the ack.
   * Downlink: alternating bit (dseq/dack).
@@ -49,8 +78,66 @@ POLL  [01][slot][flags: ack 0-2, dseq 3, down 4][cycle][mask lo][mask hi][period
 RESP  [02][slot][flags: seq 0-2, dack 3][rssi -dBm][missed u8][crc_err u8][frames]
 JOIN  [03][net base x4][flags: pairing 0][assign id x8][assign slot]
 JREQ  [04][device id x8][flags]
+NEED  [06][sat id][next cycle][mask lo][mask hi][period/50us][us to next start u16][listen u16][wanted u16][max len][flags][seqs]
+SREP  [07][sat id][cycle][heard u16][-dBm per heard slot][records: [slot | 0x80 if older][n][RESP]...]
 frames = repeated [len][frame]
 ```
+NEED / SREP are dongle to dongle only (repeater dongles, firmware 0x0031; `doorman_link.h`), at base
+`net base ^ 0x80808080`, prefix `0xC0 + sat id`. A repeater follows the main's hop and keeps the last two
+RESPs it heard from each slot; after the device slots the main asks each repeater in use for the answers it's
+missing (NEED) and takes the relayed ones (SREP) through the same path as direct ones, so it stays the only
+one that acks and decodes. Relaying works with the selective ack (`DML_F_SACK`):
+* An answer lost at the main and relayed in the same cycle is taken before the next POLL: the device never
+  resends it, and the selective ack never comes into play.
+* A slot the main holds an answer for (the one after a lost one) is still wanted: the repeater can send the
+  lost one from the cycle before (record flag 0x80), and the main then passes on both in order.
+* For each wanted slot the repeater sends the answer with the expected seq and, after it, the next one. If it
+  only has the next one, the main keeps it as the held answer, and its POLL asks the device for the lost one
+  only.
+* A record from the cycle before fills the gap only: the main takes the device's hop timing, telemetry and
+  downlink ack from answers to this cycle's POLL.
+
+The main relays only while some device loses answers, as the main alone (what a repeater took back counts as
+lost): on once one device's loss averaged over ~2 s reaches 4 %, off once every device's averaged over ~10 s is
+under 2.5 %. A repeater that took back under a tenth of what was lost over 10 s (at least 50 lost) isn't asked
+for 15 s. While it isn't relaying the main sends no NEEDs and its cycles are as without repeaters (idle
+repeaters cost the devices nothing); the repeater keeps time from the main's POLLs and JOIN beacons. Late
+answers are kept off while it relays (its cycles shift a little, and early POLLs doubled those devices' loss).
+
+Automatic repeaters (dongle 0x0032). Every dongle starts as a normal one. With no device of its own connected for
+30 s (`AUTO_IDLE_MS`, 0x0035+: before it, a device that lost a few answers turned its dongle into a repeater and
+back every few seconds) it listens on the join channel for 22 ms once a second; hearing a JOIN from another main with devices (byte 22
+bit 0x40) it becomes a repeater (RAM only). It's a dongle again after 15 s without hearing such a main, when
+pairing opens on it (0x24), or when one of its own paired devices answers the short JOIN it sends every 100 ms
+while it has pairings. Two dongles without devices both stay dongles. A repeater set by hand (0x3F with a main)
+stays one; 0x3F with main base 0 makes one that picks its main itself.
+
+A repeater on its own picks the main losing the most (JOIN byte 21), then the one with fewer repeaters, then
+the strongest, and asks it for a place with an SREQ in reply to its JOIN. The main gives it a free repeater id
+and names it in its JOINs (bytes 23-27, the auto repeaters in turn); no place within 2 s and it tries another
+main (that one is skipped for 30 s). It sends the SREQ again every 4 s from the JOIN, with its status (serial,
+board, firmware, how it hears the main, LED state), and the main drops it 12 s after its last SREQ or SREP.
+Once a minute it moves to a main losing 10 points more than its own. None of this is saved to flash.
+Repeater mode off (0x31) stops all of it.
+
+A repeater leaving its main (0x0035+: a dongle again, its role cleared, or repeater mode off) says so first: it
+listens on the join channel for up to 300 ms and answers the main's next JOIN with an SBYE
+`[0x09][its net base x4][main's net base x4][sat id | 0x80 if set by hand, else 0]`. The main drops it from its
+repeaters at once (a hand-set one from the mask it saves once idle) instead of asking an absent repeater.
+
+JOIN from 0x0032: 28 bytes. [21] worst device loss % as the main alone; [22] repeaters in use (bits 0-1),
+0x40 devices connected, 0x80 relaying now; [23] an auto repeater's id | 0x80 (0: none), [24..27] its net base.
+Radios take any JOIN of at least 21 bytes.
+
+LED (link_led): relaying solid (green on RGB), attached and idle a slow 2 s pulse (orange), weak signal to
+its main (-75 dBm or worse) a fast flash (orange), looking for a main a short blink twice a second (blue). All
+LEDs are on PWM; the Holyiot and PCA10059 RGB LED is red P0.08, green P1.09, blue P0.12. Kuroshin and the
+Index board drive no LED.
+
+While relaying every cycle is longer by a fixed reserve: 220 us per repeater plus what a full SREP
+needs beyond the join window, and the answer size is capped so the cycle stays within the 12.75 ms a POLL can
+announce. Re-poll (0x2F) is skipped while repeaters are in use. A repeater has 7 addresses for slots: with
+more than 7 devices the main names the 7 to listen to in each NEED, the ones that lost the most answers.
 
 ### Joining and pairing
 * An unjoined device answers about half of the JOIN beacons with a JREQ carrying its radio
@@ -119,10 +206,36 @@ frames = repeated [len][frame]
 * POLL flag `DML_F_SACK` (0x20): the dongle holds the answer that came after a lost one (seq ack+2) and
   delivers both in order when the lost one arrives; a radio that knows the flag resends only the lost one.
   Older radios resend both (the dongle drops the repeat).
+* POLL flag `DML_F_SACK2` (0x40, dongle 0x0051 only): the dongle also held seq ack+3. Dropped in 0x0052: when
+  the lost one came, all held answers were decoded inline in the exchange (~320-720 us each), which overran the
+  slot, moved the POLLs late and knocked dongles in step out of it. Radios 0x6A000035 / 0x0A000028 still take it.
 * Radio queue: batches queue up to 4 answers' worth; over that, light is dropped and IMU may still use the
   whole 1 KB. An answer closes the open batch only when nothing closed is waiting.
 * Light is also dropped once the oldest queued batch is older than 3 cycles (25 ms at least), so a lossy
   link can't build a backlog that delays everything behind it; IMU always goes.
+
+### Late answers (radios 0x6A000029, dongle 0x0030)
+* An Index-family radio can build its answer just before the POLL it expects instead of right after
+  the last one (air `0xF0 'A' [1 on / 0 off / 2 just ask]`, replying `[on][lead u16]`): the answer
+  carries newer data, by up to a cycle. A POLL that comes earlier than it expected gets no answer.
+  Radios boot with them on; HTC radios keep them off (they cost those 4-5 points of loss).
+* The dongle decides: on while cycles are 8 ms or longer, off below 7 ms, each held 2 s before it
+  switches, and sent again to every device that joins (one that rebooted has them on). Measured with
+  6 devices: at ~5 ms cycles they cost clean devices 1-1.5 points of loss and saved no delay; at
+  ~9 ms about even. A radio whose version the dongle doesn't know yet is asked with `0xF0 'X'`.
+
+### Topping up (radios 0x6A000033 / 0x0A000027)
+* Frames that come while the radio listens go into its armed answer, up to the POLL, if that answer has never
+  been on the air (a resend must match what the dongle may hold). The radio isn't restarted, so it costs no POLLs
+  (late answers' restart did): the radio reads the length when its TX starts, at least ~130 us after the POLL's
+  ADDRESS, and the radio checks ADDRESS just before writing it. Batching radios close the open batch into it once,
+  250 us before the POLL is due (closing one per frame split batches up). Air `0xF0 'A' [2 on / 3 off]`
+  (byte 5 of the reply: off). Newest data's age when the answer goes out, alternating 30 s runs:
+  Tracker 1.0 4.9 -> 2.4 ms, Index controller 4.7-5.6 -> 2.7 ms, loss the same.
+* Air `0xF0 'I'` (both families, cleared on read): `[gap 8][age 8][wait 8][runs 4]` u16 histograms (500 us
+  buckets, the last open-ended; gap between IMU samples, age of the newest sample an answer carries, wait from
+  building it to sending it, POLLs missed in a row 1 / 2 / 3-5 / 6+) and the mean age (u16 us). Air `'T'` adds
+  exchanges, re-arms too close to the next POLL, deaf time sum/max and top-ups.
 
 ### Feature reads and drop counts
 * The host reads a feature with `[0xC5][tag][id]`; the radio asks the main MCU (`P id`) and
@@ -133,13 +246,20 @@ frames = repeated [len][frame]
 
 ## Dongle USB interface (VID:PID 6767:0727, "Doorman Dongle")
 
-**Four HID interfaces** (firmware 0x000D), 64-byte reports, 1 ms interval (endpoints
-0x01/0x81 .. 0x04/0x84). **Slot s streams on interface s % 4**; interface 0 also carries every
-command and reply (replies go first). One interrupt IN endpoint sends at most one 64-byte report
+**Five HID interfaces** (firmware 0x002B; four, endpoints 0x01/0x81 .. 0x04/0x84, from 0x000D),
+64-byte reports, 1 ms interval. Interface 0 has IN 0x81 and OUT 0x01; interfaces 1-4 only send
+(IN 0x82 .. 0x85): the host writes on interface 0 only, and six endpoints instead of ten leave room in
+a USB 2.0 hub's periodic budget (eight on a hub chip shared with other full-speed devices failed with
+Code 10). **Slot s streams on interface s % 5** (s % 4 on four-interface firmware); interface 0 also
+carries every command and reply (replies go first). Hosts take the count from the USB bcdDevice
+(the firmware version): five from 0x002B. An interface tops out at 59.7 kB/s of stream (measured
+with the dongle's test load); a Tracker 3.0 on 2.0 base stations streams ~18 kB/s, so ten devices on
+four interfaces put three on two of them, ~90 % full: those slots dropped 6-48 frames/s and their IMU
+queued 28-43 ms (median). Five keep every interface at two. One interrupt IN endpoint sends at most one 64-byte report
 per 1 ms frame (~61 kB/s). With two interfaces the even slots' endpoint ran near that limit with
 five devices, and their data waited in the dongle: a controller in slot 2 arrived 12-27 ms older
 at the median (p90 31-61 ms) than one in slot 1. With four, at most two devices share an
-endpoint (both controllers then 5-6 ms median, p90 ~11.5 ms). Hosts open all four (grouped by USB
+endpoint (both controllers then 5-6 ms median, p90 ~11.5 ms). Hosts open all of them (grouped by USB
 serial) and read them all: the driver (`DoormanDongle::devs_`), the dongle manager, the installer
 and `doorman_link.py`. Older two-interface firmware isn't supported.
 
@@ -159,7 +279,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | cmd | meaning |
 |---|---|
 | 0x01 | info: magic, fw version, variant (sd/nosd), WDT, app base, RESETREAS, uptime, device id, crash record, quick crashes, SoftDevice present |
-| 0x02 | USB counters |
+| 0x02 | USB counters: data bytes 12-15 reply enqueues including replacements, 16-19 max pending reply depth, 20-23 oldest replies dropped on queue overflow (little-endian u32, since boot). Counters are sampled before this reply is enqueued. From 0x0056 (u16 unless said, since boot): 24-25 TinyUSB asserts failed, 26-27 the last one's line (`dongle-fw.md`), 28-29 bus resets, 30-31 suspends, 32-35 deferred DMA starts (u32), 36-37 longest wait between `tud_task()` calls in ms, 38-41 ms since the last USB command before this one (u32). Sent unasked (seq 0), at most once a second, when the assert count rises, and when a command has come since boot and none for 2 s, then 4, 8, 16 ... s (back to 2 s at the next command) |
 | 0x03 | echo |
 | 0x10 / 0x11 | enter the UF2 / serial DFU bootloader |
 | 0x12 | reset |
@@ -175,16 +295,49 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | 0x27 | channels: mask, loss % per hop channel, joins, net base |
 | 0x28 | codec: air bytes, frame bytes, bad frames; the radio's queue drops, reply drops (u32 each); bytes 20-21: most bytes waiting for USB since the last read (u16); 22-25: test-load bytes queued (u32); 26-29 codec resyncs (u32), 30 CRC-8 on, 31 batches on |
 | 0x2B | test load `[slot mask][kB/s]`: filler `'Z'` frames queued for USB on those slots (empty ones too), as if devices sent them. `0 0` stops it. `doorman/tools/load.py dongle` |
-| 0x2C | USB inside radio exchanges `[bits, 0xFF keeps]`: 1 while the POLL goes out, 2 while listening, 4 between decoded frames. Default 3 (4 delays the next POLL: loss ~18%) |
-| 0x2D | timing `[adaptive 0/1, 0xFF keeps]`: reply period, slot, slot budget, exchange avg/max (u32 us), adaptive, max resp, decode avg/max (u32 us at 22/26); 0x0028+: 30 worst saturation %, 31 large answers, 32 normal answer size, 33 devices in the plan, 34-41 saturation % per slot; counters reset on read |
+| 0x2C | USB inside radio exchanges `[bits, 0xFF keeps]`: 1 while the POLL goes out, 2 while listening, 4 between decoded frames. Default 3 (4 delays the next POLL: loss ~18%). Timing modes 0/1 only |
+| 0x2D | timing mode `[0, 1, 3; 0xFF keeps]` (other values: status 2): 0 fixed slots, 1 adaptive slots, 3 (default, firmware 0x0031) adaptive slots with each POLL started by a timer compare, at most 64 B of downlink per POLL; reply period, slot, slot budget, exchange avg/max (u32 us), mode requested, max resp, decode avg/max (u32 us at 22/26); 0x0028+: 30 worst saturation %, 31 large answers, 32 normal answer size, 33 devices in the plan, 34-43 saturation % per slot; 0x0031+: 44 mode in effect; counters reset on read. Older firmware takes only 0/1 (adaptive off/on) |
 | 0x2E | deferred decode `[0/1, 0xFF keeps]` (default 1) |
 | 0x2F | re-poll missed slots in the same cycle `[0/1, 0xFF keeps]`, then re-polls and answered (u32). Default 0 |
+| 0x30 | adaptive-hopping tuning (fw 0x0034+, RAM only) `[bad_pct][min_on][everywhere_pct][flags]` (0 keeps, 0xFF resets to default; `bad_pct` 2..25 default 4 (8 before 0x004D), `min_on` 3..16 or 0xFF for built-in floor rule, `everywhere_pct` 10..50 default 20, `flags` `0x80 \| bits`: bit 0 lower-quartile baseline, bit 1 lock channels in `home`) -> `[bad_pct][min_on][everywhere_pct][flags][def_bad][def_min][def_everywhere]` |
+| 0x31 | repeater mode (fw 0x0035+) `[0 off / 1 on / 0xFF reads]` -> `[on]`. On by default. Off: never a repeater, on its own or set by hand (that role is cleared); an automatic repeater turns back into a dongle at once. Kept in flash with the pairings (role page flags byte, `ROLE_F_NO_AUTO`) |
 | 0x32 | ghost-follow `[0/1, 0xFF keeps]` (other values: status 2): on (0), ghost polls sent and answered (u32 at 2 / 6, since start). Default 1 |
 | 0x33 | rejoin `[slot]`: the slot is not polled (for 1.5 s at most), so its radio rejoins (status 2: not paired). The host sends it when a connected device has sent nothing for 6 s |
-| 0x34 | set a slot's name `[slot][len][UTF-8, up to 59 B]`, len 0 clears (status 2: not paired or too long). Kept in flash with the pairings; forgetting or re-pairing the slot clears it |
+| 0x34 | set a slot's name `[slot][len][UTF-8, up to 59 B; 43 B from 0x003B]`, len 0 clears (status 2: not paired or too long). Kept in flash with the pairings, on the device's list entry from 0x003B (it follows the device to another slot); forgetting the slot clears it |
 | 0x35 | a slot's name `[slot]` -> `[len][UTF-8]` |
+| 0x46 | pairing list entry (0x003B+) `[index]` -> `[max 64][count][used][slot or 0xFF][on][id x8][radio u32][name len][UTF-8]` |
+| 0x48 | forget a list entry (0x003B+) `[index]`: its slot (if it has one) is freed |
+| 0x49 | set a list entry's name (0x003B+) `[index][len][UTF-8, up to 43 B]` |
+| 0x4A | low latency (0x0051+) `[0 off / 1 on, 0xFF reads]` -> `[state][each slot's radio state, 0xFF unknown]`; RAM at once, flash once nothing is connected (role flags bits 2-3, nonzero = on) |
+| 0x4B | testing switches (0x0052+) `[DML_TST_* bits, 0xFF reads]` -> `[switches][each slot's radio state, 0xFF unknown]`; RAM only. 0x01 link keys off (moot since 0x0053: keys are off by default), and from 0x0054 / radios 0x6A000038 three changes that are off by default (as in 1.0.5) turned back on: 0x02 16-bit preamble for the Index family, 0x04 radios top up answers, 0x08 channel drop at 4 points (default 8). Radios 0x6A000036+ / 0x0A000029+ take air 'q' `[bits & 0x07]` -> `'q' [state]`, RAM only |
+
+Pairing list (dongle 0x003B+): up to 64 devices paired, the 10 slots each bound to one. A device keeps its slot. A
+paired device without one (a spare) takes a free slot, else the slot whose device has been off longest (3 s at
+least, never in the first 20 s after the dongle starts); the slot changes hands only once it answers a poll. Pairing
+by hand may take any slot whose device is off; with every slot's device on it's listed without a slot. Replacing a
+slot's device keeps the old one on the list as a spare. A dongle that hears another dongle's JOIN assign a device it
+also has leaves it alone for 3 s, and a radio (wm3 0x6A00002C / HTC 0x0A00001D+) takes only the dongle it lost for
+5 s. Pairing into a slot whose device is on (dongle 0x003C+) turns that device off first (0x003D+: only once a device
+in pairing mode asks for the slot; polled 0.5 s more to get the power-off there, then not polled for 1.3 s until
+its radio gives the dongle up), then assigns the new one. cmd 0x24 `[5]` 1 (0x003D+; the driver always sets it
+for SteamVR's pairing): with every slot's device on, the device being paired replaces the one connected last
+instead of becoming a spare. A device paired with every slot's device on is a spare: it's
+connected for a moment on the slot connected last (that slot's device dropped first; its data never reaches the host),
+sent the host's power-off ('P' 9f "off!") once it answers, and the slot goes back to its own device. A device in
+pairing mode takes no power-off until it has joined. (Radios 0x6A00002D / 0x0A00001F also understand a JOIN slot of
+DML_SPARE, 0xFE, which the dongle no longer sends.) The flash page holds the list (magic "OHPL"); older firmware reads it as empty, so a downgrade loses pairings.
+| 0x36 | home (fw 0x002F+) `[lo][hi]` (0 only reads; 0xFFFF = all 16, the default; fewer than 4 channels (5 before 0x003A, 8 before 0x0030): status 2, nothing changed): home u16, mask in use u16, channels kept on, fewest for a clearly bad channel. RAM only: a replug or restart clears it. Older firmware: status 1 |
+| 0x38 | radio versions (fw 0x002C+) -> `[n][u32 LE per slot]`: each paired device's radio as it last answered `0xF0 'X'`, kept in flash (0 unknown) |
+| 0x39 | set a slot's remembered radio version (fw 0x002D+) `[slot][u32 LE]` -> `[slot]`: the installer, after updating a device it then turns off. A committed radio update (`0xF0 '['` status 0 on its way up) clears it to unknown |
 | 0x29 | live `[first]` (6 slots per reply, as 0x25): per slot `[used\|active<<1][rssi last rx][rssi last tx][min][max][channel][ms since reply u32]`. Min/max reset on read |
 | 0x2A | identity: the slot's last `H` frame (16 B, zeros if none) |
+| 0x3C | main: repeaters in use `[mask, 0xFF reads][1: also save to flash now]` -> `[mask in use][mask saved]`. Applied in RAM; saved with byte 3 = 1, or by the dongle once no device is connected (a page erase halts the radio ~85 ms). Status 2 on a repeater |
+| 0x3D | repeater status `[page]`: 0 `[role running][synced][sat id][channel]`, u32 from 4: cycles, NEEDs, SREPs; `[main -dBm at 16]`, from 0x0032 `[17 main followed u32][30 LED state]`. 2: mains heard, 8 x 7 B from 1 (base u32, -dBm, loss %, JOIN byte 22). 1: per slot RESPs heard (u32 x10 from 1), -dBm (x10 from 41). Totals |
+| 0x3E | main: relay stats `[page][first]`: 0 per repeater (16 B from 1+16k: asked, SREPs, taken, ms since its last SREP; u32), `[33 mask][34 reserve us u16][36 relaying now][37 s before a useless repeater is asked again][38 auto repeaters
+mask][39 and 43 their net bases u32][52, 53 -dBm the main hears each repeater at]`. Page 2 (0x0032): per auto
+repeater 20 B from 1+20k: net base u32, SREQ bytes 9-21 (device id x8, board, firmware u16, -dBm of the main,
+LED state), -dBm at the main, 0.1 s since its last SREQ u16. 1 `[first 0-4]`: 6 slots of 9 B: relayed, taken (u32), -dBm at the repeater. Totals; 0x23 counts an answer relayed in its own cycle as an answer |
+| 0x3F | role `[0/1, 0xFF reads][sat id 0-1][main net base u32]` -> `[role][sat id][main base u32][own net base u32][mask in use][role running][repeater mode on (0x0035+)]`. 1: a repeater of that main (kept in the pair page after the radio versions, applied at once; status 2 for an invalid base or its own). A repeater refuses 0x21 and 0x24. Firmware without repeaters: status 1 |
 
 ## Device frames (uplink, inside RESP)
 
@@ -195,6 +348,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | `H` `[1][device_id u32][gyro range][accel range][hw_version u32][fw build u32]` | identity, on every link-up; serial = `LHR-%08X` of device_id |
 | `B` `[percent \| charging << 7]` | battery, every 5 s and on link-up |
 | `P` + bytes | reply to a downlink `P` |
+| `t` `[kind][report]` | input from a main firmware the radio answered `u` with 3 (EOZ gloves): kind 0 / 1 are its `Q` / `n` reports, 2 its mapped-input record (the host reads it as wired type 0x0900). `t [kind]` alone sets the mode |
 | `0xF0` ... | the radio's own updater (`radio-fw.md`) |
 | `0x52` / `0x53` | link up / down (also reported to the main MCU over SPI) |
 
@@ -207,6 +361,9 @@ Downlink frames (`0x21` command):
     after an update instead of rebooting them; the user turns them back on;
   * host reboot 0x95.
 * `0xF0` frames: radio updater, handled by the radio itself (never reaches the main MCU).
+* A device with a link key takes a radio update (`Y`/`Z`/`[`), the bootloader (`U`) and `k` only in POLLs whose
+  first frame is the tag `[13][0xF1][ctr][tag8]` (`link-keys.md`); everyday downlink goes untagged. Keys go over
+  `0xF0` `N`/`n`/`w`/`k`.
 
 The **sensor type** (the hardware ID's low byte, e.g. tracker 4, Index 9) decides how openhouse
 decodes OOTX. A stock-LPC device doesn't put it in its config, so the host reads feature 0x05
@@ -224,6 +381,20 @@ decodes OOTX. A stock-LPC device doesn't put it in its config, so the host reads
 * **Answers decoded off the critical path**: kept per slot and decoded one frame at a time while the
   radio receives the next answer (and in idle time); a slot's answer is always finished before it's
   polled again. Exchanges 912 -> ~620 us.
+* **Shortest cycle with a Tracker 1.0** (dongle 0x0046): a radio without batches (its JREQ has no `DML_JF_BATCH`:
+  the Tracker 1.0's nRF51) can't turn around in a short cycle. Alone on a dongle the cycle was ~0.8 ms (one slot +
+  `JOIN_TAIL_US`) and it heard only every other POLL (~60 % loss on every radio version); while one is on, the cycle
+  stays at least `SLOW_RADIO_US` (1.7 ms, ~590 POLLs/s, what it answered before).
+* **Longer slots with a Tracker 1.0** (dongle 0x004D): while one is on its slot's guard is 100 us more
+  (`SLOW_RADIO_GUARD_US`): ~2 -> ~1.2 % lost, at ~14 % fewer POLLs (three still Tracker 1.0s: ~460 -> ~395 per
+  second each). The radio's counters (air `'T'`) show it's never late re-arming (deaf ~0.4 ms of a ~3.2 ms cycle):
+  what's left is POLLs that don't reach it, spread over every channel. Capping answers to the slot changed nothing.
+* **Per-slot lengths** (dongle 0x004E): each slot gets the measured exchange plus its own guard (the extra 100 us
+  only for batchless radios), so an Index controller's slot doesn't pay for a Tracker 1.0's. `join_beacon` and the
+  schedule sum `slot_len[]`.
+* **Bad channels at 4 points over the typical loss** (dongle 0x004D, `CH_BAD_PCT`; 8 before): a channel losing 9 %
+  against ~1 % typical stayed on for 20 s. Over alternating one-minute runs, 4 lost ~0.1-0.4 points less than 8 at
+  about the same number of channels on; 3 dropped channels too eagerly (worst second 9 %).
 * **Adaptive slots**: each slot's share is the 90th percentile of the last 32 cycles' exchanges plus
   120 us, bounded by the old worst case (450 + 4 x max resp). Six devices: ~160 -> 164-168 polls/s.
 * **Load tests** (`doorman/tools/load.py`): dongle filler (0x2B) loads queues, USB and the host;
@@ -231,3 +402,60 @@ decodes OOTX. A stock-LPC device doesn't put it in its config, so the host reads
   at ~23 kB/s each (air saturated) plus 20 kB/s on slots 6-7, all six read their configs in 0.55-1.3 s
   with 0 drops; dongle 0x000D under the same load: 19 failed config reads in a minute, 170-300 drops/s.
 
+## Dongles in step (dongle 0x0035)
+
+Dongles side by side deafen each other on any channel: one's POLL, centimetres away, swamps the other's receiver
+while it listens for a far device (measured: a second dongle on the other 8 channels doubled a dongle's loss;
+Holyiot amplifiers made 2-5% into 20-30%). Dongles that hear each other therefore run in step: the same cycle
+start, slot length and slot count, so all send their POLLs at the same moments and listen at the same moments.
+
+- JOIN gains bytes 28-35 (`DML_JOIN_LEN_S` 36): [28] the slot it needs / 8 us, [29] its devices, [30] flags
+  (`DML_SYNC_F_FOLLOW` 1, `DML_SYNC_F_LEAD` 2), [31] [32] the shared slot / 8 us and slot count (leader), [33] how
+  late its last beacon started after its due time, us, [34] the repeater room it needs / 8 us, [35] the shared
+  repeater room / 8 us (leader).
+- A dongle on its own with devices listens 22 ms on the join channel every 5 s. The lowest net base leads: a fixed
+  cycle (count x slot + 700 us window, every cycle), its beacon every 8 cycles at the window's start, listening for
+  the others in the windows of even cycles between. A change of the shared cycle is announced in a beacon and taken
+  from the cycle after it.
+- A follower takes slot and count from the leader's beacon and its cycle start from the beacon's address time (TIMER3
+  capture) - 64 us - [33] + 700 us; small errors (under 150 us) are corrected by half each beacon. Its own beacon goes
+  2 x rank cycles after the leader's (rank: 1 + the dongles between the leader's base and its own; up to 4 in step).
+  2 s without the leader's beacon: on its own again.
+- Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
+  and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
+  main's NEEDs and beacon, so it's in step with all of them.
+- cmd 0x44: [1][1 off / 0 on] switches it (RAM only, for tests); else reads [mode 0 alone/1 leading/2 following]
+  [rank][cycle of 8][slot/8][count][error us s16][corrections u32][leader lost u32][leader base u32][beacon lag][heard]
+  [windows listened u32][leader heard in them u32][cycle restarts u32][repeater room / 8 us].
+  `dongle.py sync [SECS] | on|off`.
+- Measured (Kuroshin + Pro Micro, 2 devices each, split homes, 4 A/B rounds): off 5.1% / 3.9% loss, on 1.6% / 1.4%;
+  follower error mean 11 us, max 33 us.
+
+cmd 0x43 (0x0035): a command for repeater [id] `[id][n][n bytes: cmd seq args]` -> `[state]`; `[0xFF]` reads
+`[state 0 none/1 waiting/2 replied][seq][n][reply]`. Carried in a NEED with `DML_NEED_F_CMD` (0x02) after the expected
+seqs as `[seq][n][bytes]`; the repeater runs it in its main loop (only 0x01 and the bank commands 0x40-0x42) and
+answers in an SREP record `[0x7E][n+1][seq][reply]`. Used for wireless repeater updates; a repeater also on USB is
+updated over USB.
+
+## Low latency (dongle 0x0051, radios 0x6A000035 / 0x0A000028)
+
+Air `0xF0 'Q' [0 off / 1 on / other: just ask]` -> `[state]`. The dongle sends it alongside the late-answers switch,
+and again after a rejoin (a joining radio starts off). Resends (go-back, selective ack) stay on either way. The dongle
+manager's "Tolerate packet unreliability" checkbox (off by default) sets it.
+
+| | off | on |
+|---|---|---|
+| radio queue, plain path | 384 B | 112 B |
+| radio queue, batches | 4 answers | 1 |
+| light dropped when the head waits | 3 cycles / 25 ms | 1.5 / 8 ms |
+| IMU dropped when the head waits | never | 3 cycles / 20 ms |
+| late answers (Index radios) | cycles >= 8 ms | always (not while relaying) |
+| large answers when saturated | yes | no |
+
+Measured (Index controller, still, in view; IMU delay p99 over the fastest sample, 2 x 30 s each): 0 % loss
+12 -> 4 ms, 20 % loss 31 -> 38 ms (no gain: the resends themselves), 30 % loss 156 -> 67 ms (the queue no longer
+backs up); on drops ~5 % of IMU samples by age. A Tracker 1.0's queue never backs up: no difference there.
+
+Not done: skipping a lost answer instead of resending it. Every batch is coded against the state the ones before
+it left (IMU history, LH2 rotations), so a skipped answer makes the next one and everything queued behind it
+undecodable; it would cost 2-3 answers of data per loss and the LH2 predictor's history, to save about a cycle.

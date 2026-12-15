@@ -1,0 +1,238 @@
+#include "hid_list.hpp"
+
+#include <hidapi/hidapi.h>
+
+#include <cctype>
+#include <cstdlib>
+#include <cwctype>
+#include <filesystem>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cfgmgr32.h>
+#include <devpropdef.h>
+extern "C" {
+#include <hidsdi.h>
+}
+#include <setupapi.h>
+#endif
+
+namespace lh::usb {
+
+namespace {
+// The 4 hex digits after `key` ("vid_"), case-insensitive.
+bool HexAfter(const std::string& lower, const char* key, uint16_t* out) {
+  const size_t at = lower.find(key);
+  if (at == std::string::npos) return false;
+  const std::string digits = lower.substr(at + std::char_traits<char>::length(key), 4);
+  if (digits.size() != 4) return false;
+  for (char c : digits)
+    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+  *out = static_cast<uint16_t>(std::strtoul(digits.c_str(), nullptr, 16));
+  return true;
+}
+}  // namespace
+
+bool ParseHidPath(const std::string& path, uint16_t* vid, uint16_t* pid, int* iface) {
+  std::string lower = path;
+  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (!HexAfter(lower, "vid_", vid) || !HexAfter(lower, "pid_", pid)) return false;
+  // No "mi_": a device with one interface, interface 0 (as hidapi has it). The Vive Watchman
+  // dongle is one; taken as -1, every one was left out.
+  *iface = 0;
+  const size_t mi = lower.find("&mi_");
+  if (mi != std::string::npos && mi + 6 <= lower.size() && std::isxdigit(static_cast<unsigned char>(lower[mi + 4])) &&
+      std::isxdigit(static_cast<unsigned char>(lower[mi + 5])))
+    *iface = static_cast<int>(std::strtoul(lower.substr(mi + 4, 2).c_str(), nullptr, 16));
+  return true;
+}
+
+std::wstring SerialFromInstanceId(const std::wstring& id) {
+  std::wstring upper = id;
+  for (wchar_t& c : upper) c = static_cast<wchar_t>(std::towupper(c));
+  if (upper.rfind(L"USB\\", 0) != 0 || upper.find(L"&MI_") != std::wstring::npos) return {};
+  const size_t slash = id.rfind(L'\\');
+  if (slash == std::wstring::npos || slash + 1 >= id.size()) return {};
+  std::wstring serial = id.substr(slash + 1);
+  if (serial.find(L'&') != std::wstring::npos) return {};   // made up by Windows: no serial
+  return serial;
+}
+
+uint16_t RevisionFromHardwareId(const std::wstring& id) {
+  std::wstring upper = id;
+  for (wchar_t& c : upper) c = static_cast<wchar_t>(std::towupper(c));
+  const size_t at = upper.find(L"&REV_");
+  if (at == std::wstring::npos || at + 9 > upper.size()) return 0;
+  uint16_t rev = 0;
+  for (size_t i = at + 5; i < at + 9; ++i) {
+    const wchar_t c = upper[i];
+    if (!std::iswxdigit(c)) return 0;
+    rev = static_cast<uint16_t>(rev * 16 + (c <= L'9' ? c - L'0' : c - L'A' + 10));
+  }
+  return rev;
+}
+
+#ifdef _WIN32
+namespace {
+std::wstring InstanceId(DEVINST inst) {
+  wchar_t id[MAX_DEVICE_ID_LEN + 1] = {};
+  if (CM_Get_Device_IDW(inst, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) return {};
+  return id;
+}
+
+// DEVPKEY_Device_BusReportedDeviceDesc (devpkey.h): the product string the device gave when it
+// was plugged in, kept by Windows.
+const DEVPROPKEY kBusReportedDeviceDesc = {
+    {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 4};
+
+// The first ancestor that's a whole USB device (the HID interface's parent is the USB interface
+// on a composite device, and its parent the device), or 0; *id gets its instance ID.
+DEVINST UsbDevice(DEVINST inst, std::wstring* id) {
+  for (int depth = 0; depth < 4; ++depth) {
+    DEVINST parent = 0;
+    if (CM_Get_Parent(&parent, inst, 0) != CR_SUCCESS) return 0;
+    inst = parent;
+    *id = InstanceId(inst);
+    std::wstring upper = *id;
+    for (wchar_t& c : upper) c = static_cast<wchar_t>(std::towupper(c));
+    if (upper.rfind(L"USB\\", 0) == 0 && upper.find(L"&MI_") == std::wstring::npos) return inst;
+  }
+  return 0;
+}
+
+// The bcdDevice, from the first of the USB device's hardware IDs ("USB\VID_..&PID_..&REV_xxxx").
+uint16_t UsbRevision(DEVINST usb) {
+  wchar_t ids[512] = {};
+  ULONG size = sizeof ids - sizeof(wchar_t);
+  if (CM_Get_DevNode_Registry_PropertyW(usb, CM_DRP_HARDWAREID, nullptr, ids, &size, 0) != CR_SUCCESS) return 0;
+  return RevisionFromHardwareId(ids);
+}
+
+std::wstring UsbProduct(DEVINST usb) {
+  wchar_t text[256] = {};
+  ULONG size = sizeof text - sizeof(wchar_t);
+  DEVPROPTYPE type = 0;
+  if (CM_Get_DevNode_PropertyW(usb, &kBusReportedDeviceDesc, &type, reinterpret_cast<PBYTE>(text), &size, 0) != CR_SUCCESS ||
+      type != DEVPROP_TYPE_STRING)
+    return {};
+  return text;
+}
+
+std::string Narrow(const std::wstring& w) {
+  if (w.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr);
+  std::string s(size_t(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), s.data(), n, nullptr, nullptr);
+  return s;
+}
+
+std::wstring RegistryText(DEVINST inst, ULONG property) {
+  wchar_t text[256] = {};
+  ULONG size = sizeof text - sizeof(wchar_t);
+  if (CM_Get_DevNode_Registry_PropertyW(inst, property, nullptr, text, &size, 0) != CR_SUCCESS) return {};
+  return text;
+}
+
+// "Intel(R) USB 3.20 eXtensible Host Controller / Port_#0003.Hub_#0002 / Port_#0001.Hub_#0004": the
+// controller, then each hub port down to the device.
+std::string UsbPort(DEVINST usb) {
+  std::vector<std::wstring> parts;
+  DEVINST inst = usb;
+  for (int depth = 0; depth < 10; ++depth) {
+    std::wstring id = InstanceId(inst);
+    for (wchar_t& c : id) c = static_cast<wchar_t>(std::towupper(c));
+    if (id.rfind(L"USB\\ROOT_HUB", 0) == 0) {   // its parent is the controller
+      DEVINST controller = 0;
+      if (CM_Get_Parent(&controller, inst, 0) == CR_SUCCESS) parts.push_back(RegistryText(controller, CM_DRP_DEVICEDESC));
+      break;
+    }
+    if (id.rfind(L"USB\\", 0) != 0) break;
+    const std::wstring at = RegistryText(inst, CM_DRP_LOCATION_INFORMATION);
+    if (!at.empty()) parts.push_back(at);
+    DEVINST parent = 0;
+    if (CM_Get_Parent(&parent, inst, 0) != CR_SUCCESS) break;
+    inst = parent;
+  }
+  std::string out;
+  for (auto it = parts.rbegin(); it != parts.rend(); ++it) out += (out.empty() ? "" : " / ") + Narrow(*it);
+  return out;
+}
+}  // namespace
+
+std::vector<HidEntry> ListHid(uint16_t vid) {
+  std::vector<HidEntry> out;
+  GUID hidGuid;
+  HidD_GetHidGuid(&hidGuid);
+  HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+  if (set == INVALID_HANDLE_VALUE) return out;
+  SP_DEVICE_INTERFACE_DATA iface{};
+  iface.cbSize = sizeof iface;
+  for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, i, &iface); ++i) {
+    DWORD size = 0;
+    SetupDiGetDeviceInterfaceDetailW(set, &iface, nullptr, 0, &size, nullptr);
+    if (size == 0) continue;
+    std::vector<unsigned char> buffer(size);
+    auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buffer.data());
+    detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof dev;
+    if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, size, nullptr, &dev)) continue;
+    HidEntry e;
+    e.path = Narrow(detail->DevicePath);
+    if (!ParseHidPath(e.path, &e.vid, &e.pid, &e.iface)) continue;
+    if (vid != 0 && e.vid != vid) continue;
+    std::wstring id;
+    if (const DEVINST usb = UsbDevice(dev.DevInst, &id)) {
+      e.serial = SerialFromInstanceId(id);
+      e.release = UsbRevision(usb);
+      e.product = UsbProduct(usb);
+      e.port = UsbPort(usb);
+    }
+    out.push_back(std::move(e));
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return out;
+}
+#else
+std::vector<HidEntry> ListHid(uint16_t vid) {
+  std::vector<HidEntry> out;
+  hid_device_info* list = hid_enumerate(vid, 0);
+  for (hid_device_info* d = list; d; d = d->next) {
+    if (!d->path) continue;
+    HidEntry e;
+    e.path = d->path;
+    e.vid = d->vendor_id;
+    e.pid = d->product_id;
+    e.iface = d->interface_number;
+    if (d->serial_number) e.serial = d->serial_number;
+    e.release = d->release_number;
+    if (d->product_string) e.product = d->product_string;
+    // /dev/hidrawN -> /sys/class/hidraw/hidrawN/device, a path through the USB tree:
+    // .../usb3/3-2/3-2.4/3-2.4:1.0/... -> "bus 3 port 2.4".
+    {
+      std::error_code ec;
+      const std::string name = std::filesystem::path(e.path).filename().string();
+      const auto sys = std::filesystem::canonical("/sys/class/hidraw/" + name + "/device", ec);
+      std::string port;
+      if (!ec)
+        for (const auto& part : sys) {
+          const std::string p = part.string();
+          if (p.find(':') == std::string::npos && p.find('-') != std::string::npos && std::isdigit(static_cast<unsigned char>(p[0]))) port = p;
+        }
+      if (!port.empty()) e.port = "bus " + port.substr(0, port.find('-')) + " port " + port.substr(port.find('-') + 1);
+    }
+    out.push_back(std::move(e));
+  }
+  hid_free_enumeration(list);
+  return out;
+}
+#endif
+
+}  // namespace lh::usb

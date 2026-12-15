@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <map>
@@ -24,9 +25,11 @@
 #include "raw_capture.hpp"
 #include "report_parser.hpp"
 #include "doorman_dongle.hpp"
+#include "../../common/host_load.hpp"
 
 struct hid_device_;
 struct hid_device_info;
+namespace lh::usb { struct HidEntry; }
 
 namespace lh::usb {
 
@@ -43,9 +46,14 @@ struct UsbTransportOptions {
   // Where to find SteamVR's cached device configs (lhr-xxxxxxxx/config.json).
   std::string steamLighthouseConfigDir;  // empty = $HOME/.local/share/Steam/config/lighthouse
   std::string capturePath;               // non-empty: write .lhraw capture
+  std::string recentCaptureDir;          // non-empty: keep the last minutes (SaveRecentCapture)
   // Called on the reader thread after dispatch. Never called with a transport lock held.
   std::function<void(const DeviceCommandResult&)> onCommandResult;
   bool fetchConfigIfMissing = true;      // feature 0x10/0x11 + zlib; cache remains preferred
+  // Doorman device radios: the images for over-the-air updates (a package's firmwares/radio), and
+  // whether a radio too old to track with is updated on its own (the driver under a VR runtime).
+  std::string radioImageDir;
+  bool autoRadioUpdate = false;
 };
 
 // Decodes a stream of raw reports (live or from a capture) into an IInputSink.
@@ -80,10 +88,78 @@ class ReportDecoder {
     std::unique_ptr<ButtonsReportParser> buttons;  // EndpointKind::Buttons
     std::unique_ptr<WirelessReportParser> wireless;
   };
-  void ResetWireless(Ep& ep);
+  // `sameDevice`: a radio gap, not an off notification. The device is still the one that
+  // announced its sub-protocols, so the new parser starts from them (see SeedSubProtocols).
+  void ResetWireless(Ep& ep, bool sameDevice = false);
   IInputSink* sink_;
   std::map<std::string, std::shared_ptr<DeviceState>> devices_;
   std::map<uint16_t, Ep> eps_;
+};
+
+// Hands the reader thread's reports to a decoding thread, in order, so reading never waits on
+// decoding and tracking (they run under the session's lock for every sample): a reader that
+// falls behind loses reports from the receivers' small buffers, and light arrives late.
+// Without Start() everything runs at once on the calling thread (tests, replays).
+class DecodeQueue {
+ public:
+  explicit DecodeQueue(IInputSink* sink) : sink_(sink), decoder_(sink) {}
+  ~DecodeQueue() { Stop(); }
+  void Start();
+  void Stop();    // finishes what is queued, then joins
+  void Reset() { decoder_ = ReportDecoder(sink_); std::lock_guard l(stateMutex_); states_.clear(); }   // stopped only
+
+  // Reader side (any one thread at a time).
+  void OnReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len);
+  void AddEndpoint(const EndpointInfo& e);
+  void RemoveEndpoint(uint16_t ep);
+  void RequestVersion(uint16_t ep);   // SetVersionNegotiation + SetPendingVersionRequest
+  // A sink call that has to stay in order with the reports (a detach after the device's last data).
+  void Call(std::function<void(IInputSink*)> fn);
+
+  // What the decoder last knew of a wireless endpoint, as of its last batch.
+  struct EpState {
+    bool wireless = false;
+    uint64_t generation = 0;
+    int protocolVersion = 0;
+    uint64_t lightPackets = 0, imuPackets = 0;
+    int opticalSub = 0xff;
+  };
+  EpState State(uint16_t ep) const;
+
+  struct Stats {
+    uint64_t reports = 0, dropped = 0;   // dropped: the queue was full
+    uint64_t stale = 0;                   // skipped: read more than kMaxLag before their turn
+    size_t maxDepth = 0;
+    double maxLag = 0;                    // s from a report's read to its decode
+    double busy = 0;                      // s spent decoding
+  };
+  Stats TakeStats();   // since the last call
+
+ private:
+  struct Item {
+    double t = 0;
+    uint16_t ep = 0;
+    uint8_t n = 0;
+    bool last = false;
+    uint8_t buf[64];
+    std::function<void(ReportDecoder&)> fn;   // set: a control step instead of a report
+  };
+  static constexpr size_t kMaxQueued = 60000;   // ~10 s of every receiver at full rate
+  static constexpr double kMaxLag = 1.0;        // s
+  void Push(Item&& item, bool report);
+  void Main();
+  void Run(Item& item, std::set<uint16_t>* touched);
+  void Publish(const std::set<uint16_t>& touched);
+  IInputSink* sink_;
+  ReportDecoder decoder_;   // the decoding thread's (the caller's when not started)
+  std::thread thread_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<Item> queue_;
+  bool stop_ = false, threaded_ = false;
+  Stats stats_;          // under mutex_
+  mutable std::mutex stateMutex_;
+  std::map<uint16_t, EpState> states_;
 };
 
 class UsbTransport {
@@ -96,10 +172,25 @@ class UsbTransport {
   void Stop();
 
   std::vector<EndpointInfo> Endpoints() const;
+  // How well the reader kept up, and the machine's load: the last minute's and the worst minute's
+  // (bug reports). Any thread.
+  struct Health {
+    double seconds = 0;               // covered (0: no minute finished yet)
+    double longestPauseMs = 0;        // between two reader passes
+    uint64_t fullReads = 0;           // a receiver had more waiting than one pass takes
+    double decodeLagMs = 0;           // longest from a report's read to its decode
+    double decodeBusyPercent = 0;
+    size_t queueMax = 0;
+    uint64_t dropped = 0, stale = 0;  // reports lost: queue full / decoding more than 1 s behind
+    host::Load load;
+  };
+  Health LastMinute() const;
+  Health WorstMinute() const;   // by longest pause and decoding lag
   bool CaptureHealthy() const { return capture_.Healthy(); }
   // Starts (a path) or stops (empty) a .lhraw capture while running; every open device is
   // written first, so the file replays like one started with the session.
   void SetCapture(const std::string& path);
+  bool SaveRecentCapture(const std::string& path, std::string* error) { return capture_.SaveRecent(path, error); }
   // Queued to the HID reader: never issue feature reports from host callbacks.
   void Haptic(const DeviceId& serial, double frequency, double amplitude, double duration);
   void PowerOff(const DeviceId& serial);
@@ -114,10 +205,30 @@ class UsbTransport {
     double kBytesPerSec = 0, framesPerSec = 0, lossPercent = -1, dropsPerSec = 0;
     int rssiDongle = 0, rssiDevice = 0, devicesOnDongle = 0;
     std::string name; bool keepsName = false;   // openhouse: the name on the dongle, and whether it keeps one
+    int firmware = 0; uint32_t radio = 0;        // openhouse: dongle and device radio firmware (0 unknown)
+    bool firmwareOld = false, radioOld = false;  // older than this driver's
+    double viaRepeaterPerSec = -1, viaRepeaterPercent = -1, lossAlonePercent = -1;   // openhouse: DoormanDongle::SlotStat
+    bool radioIncompatible = false;              // openhouse: too old to track with until updated
+    std::string update = "none";                 // openhouse: its radio update (RadioUpdateStateName)
+    float updateProgress = 0;
+    std::string updateError;
+    std::string diag;                            // openhouse: SlotStat::diag
+    std::string port;                            // watchman: where it's plugged in (HidEntry::port)
   };
   std::vector<Receiver> Receivers() const;
+  // Every Doorman Dongle whose firmware has repeaters (mainSerial set when its main is plugged in here too).
+  std::vector<DoormanRepeaterStatus> DoormanRepeaters() const;
   // The name a Doorman Dongle keeps for one of its slots ("OHDG-.../3"); false if there's no such slot.
   bool SetReceiverName(const std::string& receiver, const std::string& name);
+  // Updates the radio of the device in a Doorman slot ("OHDG-.../3") over the air; a device that's off
+  // is updated once it's on. False if there's no such slot.
+  bool StartRadioUpdate(const std::string& receiver);
+  // Lets go of a Doorman Dongle ("OHDG-...") for `seconds` (0: takes it back now), so another program
+  // has it to itself: openhouse-updater writing its firmware. Its devices drop until it's taken back
+  // (re-plugged dongles too). Any thread.
+  void HoldDoormanDongle(const std::string& serial, double seconds);
+  // User channel policy for Doorman Dongles (blacklist / whitelist); applied on the next reader pass.
+  void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy);
   // The device a receiver was carrying has gone (wireless dropout, powered off). Until this
   // existed, `receivers_[dongle].connected` kept the old serial: SteamVR kept showing the
   // dongle as occupied, its pairing page insisted a controller was still connected, and the
@@ -156,10 +267,12 @@ class UsbTransport {
     bool wantVersion = false;
     uint64_t generation = 0;
     std::string receiver;  // dongle serial for wireless devices
+    std::string port;      // HidEntry::port
     int sensorType = -1;   // hardware id low byte (report 0x05), -1 unknown
     std::string path;      // hidapi path, unique while plugged in
     bool bluetooth = false;  // receiver's radio in Bluetooth mode: no device can connect
-    int keepalive = -1;      // last keepalive to a receiver with no device: 1 sent, 0 failed, -1 none yet
+    int keepalive = -1;      // last keepalive to a receiver with no device or a silent one: 1 sent, 0 failed, -1 none yet
+    double lastKeepalive = 0;  // host time of the last keepalive to a silent receiver
     // A receiver can stay plugged in while another device paired to it connects: its first
     // data after a disconnect or a radio gap is checked against the device it was set up for
     // (OtherDeviceConnected). lastData: host time of its last data report.
@@ -175,11 +288,28 @@ class UsbTransport {
     double kBytesPerSec = 0, reportsPerSec = 0;
     // A receiver that doesn't answer the check is asked again until checkUntil, from nextCheck.
     double checkUntil = 0, nextCheck = 0;
+    // WakeDarkDevice: when its light and IMU last came (the parser's packet counts as last
+    // seen), and the protocol requests made since its light stopped.
+    double lightAt = 0, imuAt = 0, lastWake = 0;
+    uint64_t lightPackets = 0, imuPackets = 0;
+    int wakes = 0;
   };
+  // A wireless device sending IMU but no light at all, for seconds on end, is asked for its radio
+  // protocol again: a device-info request (ff 83) reaching it as it connects, from another program
+  // (Steam's watchdog) or ours, leaves it like that, announcing 2.0 light mode and sending none,
+  // until it is switched off and on (a request is what it takes, as after the device check). Asked
+  // after 3 s, then backing off to once a minute, so one lying in a drawer costs nothing.
+  void WakeDarkDevice(Open& o, double now);
   enum class OpenResult { Failed, Idle, Ready };
   // Opens and sets up one enumerated HID interface (Start and hotplug).
-  OpenResult OpenEndpoint(const ::hid_device_info* d, Open* out);
-  void Enumerate(bool startup);  // opens interfaces not open yet
+  OpenResult OpenEndpoint(const lh::usb::HidEntry& d, Open* out);
+  // Opens interfaces not open yet. Each open has its own thread and Enumerate waits for them
+  // up to kOpenDeadline: a device that doesn't answer (a wedged dongle blocks Windows HID calls
+  // with no timeout) must never hold up SteamVR loading the driver, nor the other devices. One
+  // that finishes later is handed to the probe thread (TakeLateOpens).
+  void Enumerate(bool startup);
+  void TakeLateOpens();  // probe thread
+  static constexpr int kOpenDeadlineMs = 5000;
   void CompleteSetup(Open& o, bool supportsVersioning);
   void RequestVersion(Open& o);
   void Run();
@@ -201,7 +331,7 @@ class UsbTransport {
 #endif
   IInputSink* sink_;
   UsbTransportOptions opts_;
-  ReportDecoder decoder_;
+  DecodeQueue decoder_;
   RawCaptureWriter capture_;
   // Doorman Dongles, one per USB serial, sorted by serial. The probe thread lists them
   // (ScanDoorman); the reader thread opens and pumps them (PumpDoorman). Each stays until
@@ -213,8 +343,18 @@ class UsbTransport {
   std::set<std::string> doormanShared_;  // probe thread: USB serials several dongles share (warned once)
   DoormanCarriers doormanCarriers_;      // reader thread: which dongle carries each device
   std::vector<std::shared_ptr<DoormanDongle>> DoormanDongles() const;  // any thread
+  // Gives the open dongles their channels (DoormanHomes). Reader thread.
+  void PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDongle>>& dongles, double now);
+  int homesPlannedFor_ = -1;
+  DoormanHomePlanner homePlanner_;
+  mutable std::mutex channelPolicyMutex_;
+  DoormanChannelPolicy channelPolicy_;
+  bool channelPolicyDirty_ = false;
+  std::set<std::string> homesOld_;   // dongles warned about firmware too old for their share
   void ScanDoorman();            // probe thread
-  void PumpDoorman(double now);  // reader thread
+  void PumpDoorman(double now);
+  std::map<std::string, double> doormanHoldReq_;   // under doormanMutex_: serial -> seconds asked (HoldDoormanDongle)
+  std::map<std::string, double> doormanHeld_;      // reader thread: serial -> until (pump time)  // reader thread
   std::vector<Open> open_;
   // Receivers whose wireless device is not connected yet (owned by the probe thread)
   // and endpoints the probe thread finished setting up (handed to the reader thread).
@@ -230,10 +370,23 @@ class UsbTransport {
   // its interface goes away, so a replugged receiver is opened again.
   std::set<std::string> paths_;
   std::set<std::string> failedPaths_;  // logged once (e.g. held open by SteamVR)
+  // Opens past their deadline, still waiting on the device: not opened again meanwhile.
+  std::set<std::string> busyPaths_;
+  // Opens that finished after their deadline (guarded by pendingMutex_), and the open threads
+  // still running (Stop waits for them a while).
+  std::vector<std::pair<Open, OpenResult>> lateOpens_;
+  std::atomic<int> openWorkers_{0};
   std::mutex pathsMutex_;
   std::atomic<uint16_t> nextEp_{0};
   std::thread thread_;
   std::atomic<bool> stop_{false};
+  // Reader health (Run): this minute so far, and the finished ones (under healthMutex_).
+  void TrackHealth(double passStart);
+  double healthFrom_ = 0, lastPass_ = 0, minutePause_ = 0;
+  uint64_t minuteFullReads_ = 0;
+  host::Sampler hostSampler_;
+  mutable std::mutex healthMutex_;
+  Health lastMinute_, worstMinute_;
   int wirelessProtocol_ = 1;
   struct HapticCommand {
     std::string serial; std::array<uint8_t, 64> report; double deadline; bool powerOff = false;
@@ -245,7 +398,7 @@ class UsbTransport {
   std::vector<PairCommand> pairing_;  // under hapticMutex_; read by the reader and probe threads
   // Run a pending pairing command for `o`'s receiver; true if one was sent.
   bool TakePairing(Open& o);
-  // The stock keepalive to a receiver with no device, each probe pass (logged when it changes).
+  // The stock keepalive to a receiver with no device (each probe pass) or a silent one (logged when it changes).
   void KeepAlive(Open& o);
   // Which device a wireless receiver has, asked by the probe thread on a handle of its own
   // (the query can take ~0.1 s and the reader thread serves every device). path: the receiver's

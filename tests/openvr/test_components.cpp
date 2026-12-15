@@ -21,6 +21,7 @@
 #endif
 #include "openvr/host_frame.hpp"
 #include "openvr/haptic_routing.hpp"
+#include "openvr/lost_hold.hpp"
 #include "openvr/telemetry_server.hpp"
 #include "openvr/watchdog.hpp"
 #include "openvr/device_abi.hpp"
@@ -269,12 +270,151 @@ TEST(RawAlignment, TakesTheLevelFromOurRoomNotAStaleDatabase) {
   EXPECT_EQ(alignment.RoomId(), "steamvr-77");
 }
 
-// A small disagreement with lighthousedb.json's level (Valve's accelerometers, ours:
-// 2 deg) keeps SteamVR's frame exactly: the anchor where SteamVR has it, so tools
-// aligning that frame (some reset past a few degrees) see no move. Our room turning
-// inside (re-levelling) changes nothing in the host frame either.
-TEST(RawAlignment, KeepsSteamVRsFrameForSmallLevelDifferencesAndNeverDrifts) {
+// A small disagreement with lighthousedb.json's level (the stock driver's estimate from Valve's
+// accelerometers, maybe years old: 2 deg here; 1.4-1.9 deg in a user's universe, the view leaning
+// one way facing forward and the other turned around). Until our room's level settles, SteamVR's
+// frame is kept as it is; then it glides to our level about SteamVR's origin (the floor there
+// stays) and is held: our room re-levelling afterwards changes nothing in the host frame.
+TEST(RawAlignment, LevelsSmallDifferencesOnceOurLevelSettlesAndNeverDrifts) {
   const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign2-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  ASSERT_TRUE(alignment.Update(snapshot));
+  const Eigen::Isometry3d steam = alignment.RawFromWorld();
+  EXPECT_GT(tilt(), 0.03) << "SteamVR's 2 deg tilt, while our level isn't known";
+  EXPECT_LT(alignment.LevelTrimDegrees(), 0);
+  const Eigen::Vector3d originInWorld = steam.inverse() * Eigen::Vector3d::Zero();
+  // our level settles: the frame glides to it, never by more than 0.5 deg/s
+  snapshot.levelSettled = true;
+  double last = tilt();
+  for (int i = 1; i <= 100; ++i) {
+    snapshot.hostTime = 0.1 * i;
+    ASSERT_TRUE(alignment.Update(snapshot));
+    EXPECT_LE(std::abs(tilt() - last), 0.5 * 0.0175 * 0.1 + 1e-9);
+    last = tilt();
+  }
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 2.0, 0.1);
+  EXPECT_LT(tilt(), 1e-6) << "level";
+  EXPECT_LT((alignment.RawFromWorld() * originInWorld).norm(), 1e-9) << "SteamVR's origin (the floor there) stays";
+  const Eigen::Vector3d heading = alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitX();
+  EXPECT_NEAR(std::atan2(-heading.z(), heading.x()), 0.0, 1e-3) << "SteamVR's heading kept";
+  // then our room re-levels by 1 deg: the anchor's raw pose, and every device's, stay
+  const Eigen::Isometry3d anchorRaw = alignment.RawFromWorld();
+  const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.017, Eigen::Vector3d::UnitX()));
+  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
+  snapshot.hostTime += 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  EXPECT_TRUE((alignment.RawFromWorld() * Eigen::Isometry3d(turn)).isApprox(anchorRaw, 1e-9));
+}
+
+// A room reset makes a new room with its own level: the frame is levelled to it again, not left with the
+// trim decided against the old room (the view stayed tilted until SteamVR restarted).
+TEST(RawAlignment, LevelsAgainAfterARoomReset) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign4-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  for (int i = 0; i <= 100; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_LT(tilt(), 1e-6);
+  // reset: a new room, whose level puts the same base 1.5 deg differently; still learning its level
+  snapshot.roomId = "room-b";
+  snapshot.levelSettled = false;
+  const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.026, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
+  for (int i = 0; i < 50; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_GT(tilt(), 0.02) << "the old room's trim, until the new level settles";
+  snapshot.levelSettled = true;
+  for (int i = 0; i < 100; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6) << "levelled to the new room";
+  EXPECT_EQ(alignment.LevelTrimDecisions(), 2);
+}
+
+// A level read at a passing moment (after a room reset: 16.5 deg, while the new room agreed with the old one to
+// 0.4 deg) isn't glided to: a large trim waits for a second look that agrees.
+TEST(RawAlignment, ALargeLevelIsTakenOnlyWhenASecondLookAgrees) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign5-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.0, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  for (int i = 0; i <= 50; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_LT(tilt(), 1e-6);
+  // reset: the new room settles while, for a moment, its origin reads 16 deg off; then it agrees again
+  snapshot.roomId = "room-b";
+  const Eigen::Quaterniond off(Eigen::AngleAxisd(0.28, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {off.w(), off.x(), off.y(), off.z()};
+  snapshot.hostTime += 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  snapshot.bases[0].worldFromBase.orientation = {1, 0, 0, 0};
+  double worst = 0;
+  for (int i = 0; i < 300; ++i) {
+    snapshot.hostTime += 0.1;
+    ASSERT_TRUE(alignment.Update(snapshot));
+    worst = std::max(worst, tilt());
+  }
+  EXPECT_LT(worst, 1e-6) << "never tilted toward the passing 16 deg";
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 0.0, 1e-6);
+  // a large difference that lasts is taken (a base moved since SteamVR saw it), once confirmed
+  snapshot.roomId = "room-c";
+  const Eigen::Quaterniond moved(Eigen::AngleAxisd(0.07, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {moved.w(), moved.x(), moved.y(), moved.z()};
+  for (int i = 0; i < 300; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 4.01, 0.05);
+  EXPECT_LT(tilt(), 1e-6);
+}
+
+// A room whose level never settles still gets SteamVR's frame levelled, after a wait.
+TEST(RawAlignment, LevelsAfterAWaitWhenOurLevelNeverSettles) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign3-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
   {
     std::ofstream f(path);
     f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
@@ -292,16 +432,11 @@ TEST(RawAlignment, KeepsSteamVRsFrameForSmallLevelDifferencesAndNeverDrifts) {
   base.id = 1; base.known = base.seen = base.origin = true;
   base.worldFromBase.orientation = {1, 0, 0, 0};
   snapshot.bases.push_back(base);
-  ASSERT_TRUE(alignment.Update(snapshot));
-  const Eigen::Isometry3d first = alignment.RawFromWorld();
-  const Eigen::Isometry3d anchorRaw = first;  // the anchor at our identity
-  EXPECT_GT(std::acos((anchorRaw.rotation() * Eigen::Vector3d::UnitY()).y()), 0.03) << "SteamVR's 2 deg tilt kept";
-  // our room re-levels by 1 deg: the anchor's raw pose, and every device's, stay
-  const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.017, Eigen::Vector3d::UnitX()));
-  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
-  ASSERT_TRUE(alignment.Update(snapshot));
-  const Eigen::Isometry3d worldFromAnchor(turn);
-  EXPECT_TRUE((alignment.RawFromWorld() * worldFromAnchor).isApprox(anchorRaw, 1e-9));
+  for (int i = 0; i <= 1190; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(alignment.LevelTrimDegrees(), 0) << "still waiting at 119 s";
+  for (int i = 1191; i <= 1300; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_GT(alignment.LevelTrimDegrees(), 1.9);
+  EXPECT_NEAR((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), 1.0, 1e-9);
 }
 
 TEST(RawAlignment, PreservesHostFrameAcrossRoomRebuild) {
@@ -412,6 +547,26 @@ TEST(RoomPublisher, SettlesAfterTheRoomStopsMovingAndBumpsTheEpochOnARealChange)
   for (int i = 0; i < 16; ++i) settled = s.Update(room(0.001), t += 0.25);
   EXPECT_TRUE(settled);
   EXPECT_EQ(s.epoch(), 2u);
+}
+
+// A room that stopped moving isn't published as settled until its level has settled too (SteamVR's
+// frame is levelled to it then): a tool aligning once it's settled never sees it tilt afterwards.
+TEST(RoomPublisher, NotSettledUntilTheLevelIs) {
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-test";
+  lh::BaseStationState base;
+  base.serial = "LHB-A101B835"; base.id = 0xA101B835; base.known = base.seen = base.origin = base.learned = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  lh::openvr::RoomPublisher publisher;
+  double t = 0;
+  for (; t < 5; t += 0.25) publisher.Publish(snapshot, Eigen::Isometry3d::Identity(), t);
+  EXPECT_FALSE(publisher.Settled()) << "still, but its level isn't settled";
+  EXPECT_NE(publisher.TakeLog().find("waiting for its level"), std::string::npos);
+  snapshot.levelSettled = true;
+  publisher.Publish(snapshot, Eigen::Isometry3d::Identity(), t);
+  EXPECT_TRUE(publisher.Settled());
+  publisher.Close();
 }
 
 TEST(HostFrame, PinsTheOriginAcrossRelevelsAndSessions) {
@@ -547,7 +702,17 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   base.sigma = 0.017;
   snapshot.bases.push_back(base);
   snapshot.roomId = "steamvr-1";
-  server.PublishState(2.0, snapshot, {}, {}, {false, 3, 0.005});
+  // Doorman slots: a main with repeater 0 in use, and a repeater of it plugged in here too.
+  std::vector<lh::Session::Receiver> receivers(2);
+  receivers[0].serial = "OHDG-A/0"; receivers[0].slot = 0; receivers[0].lossPercent = 10;
+  receivers[0].viaRepeaterPerSec = 40; receivers[0].viaRepeaterPercent = 4.4; receivers[0].lossAlonePercent = 15;
+  receivers[1].serial = "OHDG-B/0"; receivers[1].slot = 0;
+  std::vector<lh::DoormanRepeaterStatus> dongles(2);
+  dongles[0].serial = "OHDG-A"; dongles[0].role = 0; dongles[0].mask = 1; dongles[0].netBase = 0x21436587;
+  dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
+  dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
+  dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
+  server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
@@ -556,6 +721,19 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
   EXPECT_NEAR(next[0]["bases"][0]["sigma"].get<double>(), 0.017, 1e-9);
   EXPECT_EQ(next[0]["bases"][0]["channel"], "3");
+  const auto& rx = next[0]["receivers"];
+  EXPECT_EQ(rx[0]["lossAlone"], 15);
+  EXPECT_EQ(rx[0]["viaRepeater"], 40);
+  EXPECT_FALSE(rx[1].contains("viaRepeater"));
+  const auto& dj = next[0]["dongles"];
+  ASSERT_EQ(dj.size(), 2u);
+  EXPECT_EQ(dj[0]["serial"], "OHDG-A");
+  EXPECT_EQ(dj[0]["role"], "main");
+  EXPECT_EQ(dj[0]["netBase"], "21436587");
+  EXPECT_EQ(dj[0]["repeaters"][0]["answersPerSec"], 55);
+  EXPECT_EQ(dj[1]["role"], "repeater");
+  EXPECT_EQ(dj[1]["main"], "OHDG-A");
+  EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
   lh::net::Close(s);
   server.Stop();
@@ -708,6 +886,7 @@ struct PairingSession : lh::Session {
   double HostNow() const override { return 0; }
   std::vector<lh::SessionEvent> PollEvents() override { return {}; }
   void SetDeviceEnabled(const std::string&, bool) override {}
+  void SetDeviceImuDisabled(const std::string&, bool) override {}
   void SetOutputTuning(double, double, bool) override {}
   void SetMixedLight(const lh::MixedLightOptions&) override {}
   std::vector<Receiver> Receivers() const override { return receivers; }
@@ -1060,4 +1239,65 @@ TEST(Skeleton, OpenHandRestsByHowTheControllerIsHeld) {
   EXPECT_LT(spread(h.Current(false), rolled), spread(level, rolled) * 0.7);
   for (const auto& b : rolled)
     for (float v : {b.orientation.w, b.orientation.x, b.orientation.y, b.orientation.z}) EXPECT_TRUE(std::isfinite(v));
+}
+
+// Stick drift holds the thumb on the stick only without a deadzone (the stock logic): past
+// one, an untouched stick has to move further than it, radially.
+TEST(HandSkeletonTest, ThumbOnStickHonoursDeadzone) {
+  using H = lh::openvr::HandSkeleton;
+  lh::ControllerInput in;
+  EXPECT_FALSE(H::ThumbOnStick(in, 0));
+  EXPECT_FALSE(H::ThumbOnStick(in, 0.2f));
+  in.thumbstickX = 0.01;  // drift
+  EXPECT_TRUE(H::ThumbOnStick(in, 0));
+  EXPECT_FALSE(H::ThumbOnStick(in, 0.2f));
+  in.thumbstickX = 0.15; in.thumbstickY = 0.15;  // 0.21 radially, each axis under 0.2
+  EXPECT_TRUE(H::ThumbOnStick(in, 0.2f));
+  EXPECT_FALSE(H::ThumbOnStick(in, 0.25f));
+  in.thumbstickX = in.thumbstickY = 0;
+  in.thumbstickTouch = true;  // the touch sensor always counts
+  EXPECT_TRUE(H::ThumbOnStick(in, 0.5f));
+  in.thumbstickTouch = false; in.thumbstickClick = true;
+  EXPECT_TRUE(H::ThumbOnStick(in, 0.5f));
+}
+
+// The skeleton never runs without a deadzone: none set (or 0) still lifts a drifting thumb.
+TEST(HandSkeletonTest, StickDeadzoneHasAMinimum) {
+  lh::openvr::HandSkeleton hand;
+  EXPECT_FLOAT_EQ(hand.StickDeadzone(), lh::openvr::HandSkeleton::kMinStickDeadzone);
+  hand.SetStickDeadzone(0);
+  EXPECT_FLOAT_EQ(hand.StickDeadzone(), lh::openvr::HandSkeleton::kMinStickDeadzone);
+  hand.SetStickDeadzone(0.35f);
+  EXPECT_FLOAT_EQ(hand.StickDeadzone(), 0.35f);
+  hand.SetStickDeadzone(2);
+  EXPECT_FLOAT_EQ(hand.StickDeadzone(), 0.95f);
+}
+
+// Pushed right, the thumb tip goes right (the hand's +x). It went left (reported live).
+TEST(HandSkeletonTest, StickRightMovesThumbRight) {
+  const char* file = std::getenv("LH_HAND_POSES");
+  if (!file) GTEST_SKIP() << "set LH_HAND_POSES to Valve's installed vr_glove_right_poses.glb";
+  lh::openvr::HandSkeleton hand;
+  std::string error;
+  ASSERT_TRUE(hand.Load(file, false, &error)) << error;
+  auto tipX = [&](float x, bool controller) {
+    lh::ControllerInput in;
+    in.thumbstickTouch = true; in.thumbstickX = x;
+    return hand.Evaluate(in, controller)[26].position.v[0];
+  };
+  for (bool controller : {true, false})
+    EXPECT_GT(tipX(1, controller) - tipX(-1, controller), 0.005f) << (controller ? "with" : "without") << " controller";
+}
+
+// settings.json "lostGraceMs": a lost controller or tracker stays valid on SteamVR that long (a wand
+// that reacquires in 46 ms no longer blinks out), then is hidden; with 0 (the default) at once.
+// Elsewhere, with "hideLostDevices" off, and the headset, it is always held.
+TEST(LostHold, SteamVrHidesOnlyAfterTheGrace) {
+  using lh::openvr::LostPoseValid;
+  EXPECT_FALSE(LostPoseValid(false, true, 0.0, 0.0));  // off
+  EXPECT_TRUE(LostPoseValid(false, true, 0.0, 0.15));
+  EXPECT_TRUE(LostPoseValid(false, true, 0.1, 0.15));
+  EXPECT_FALSE(LostPoseValid(false, true, 0.15, 0.15));
+  EXPECT_TRUE(LostPoseValid(true, true, 5.0, 0.0));   // the headset
+  EXPECT_TRUE(LostPoseValid(false, false, 5.0, 0.0));  // Monado, WiVRn, or hideLostDevices off
 }

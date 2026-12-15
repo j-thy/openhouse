@@ -11,6 +11,7 @@
 //     on any located base.
 #pragma once
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 
@@ -57,6 +58,9 @@ class DeviceTracker {
   // Whether the output carries the acceleration (hosts predict with it; settings.json
   // "acceleration").
   void SetReportAcceleration(bool on) { reportAcceleration_ = on; }
+  // Disable IMU integration for this device (optical-only tracking for a defective IMU).
+  void SetImuDisabled(bool on);
+  void Restart() { ResetFilter(); }   // a fresh filter (bootstraps again from light)
   // Whether the output holds the pose while the device is physically still (on by
   // default). Off for head-mounted displays: a head sitting still passes the stillness
   // test most of the time, so the view froze to the head and caught up 0.1-0.65 deg
@@ -108,6 +112,13 @@ class DeviceTracker {
   std::vector<std::string> TakeLogs();
   // Keyframes for the room solver collected since the last call.
   std::vector<std::shared_ptr<const Keyframe>> TakeKeyframes();
+  // Bases whose light kept contradicting the pose from the primary, each time this device
+  // reacquired because of it: {primary, contradicting base} (Session::OnContradiction).
+  std::vector<std::pair<uint32_t, uint32_t>> TakeContradictions() {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    out.swap(contradictions_);
+    return out;
+  }
   std::shared_ptr<const TrackedObjectModel> ImuModel() const { return imuModel_; }
   TrackingSource& Source() { return source_; }
 
@@ -142,6 +153,22 @@ class DeviceTracker {
   uint64_t roomRevision_ = ~uint64_t{0};
   uint64_t altSyncRevision_ = 0;
   uint64_t updatesAtAcquire_ = 0;
+  // Acquisitions in a row that started from a carried calibration and lost the light again before
+  // converging: the carried calibration may be why (CheckHealth drops it after kCarryStrikes).
+  std::vector<std::pair<uint32_t, uint32_t>> contradictions_;
+  bool acquiredWithCarry_ = false;
+  // When this acquisition's filter first counted as calibrated (0: not yet): its tilt only levels
+  // the room after kLevelAfter of it, and never as more certain than kTiltFloor.
+  double calibratedAt_ = 0;
+  static constexpr double kLevelAfter = 20.0;                                   // s
+  static constexpr double kTiltFloor = 0.25 * 0.25 * 3.046174197867086e-4;      // (0.25 deg)^2
+  int carryStrikes_ = 0;
+  // Calibrations rejected for a large IMU misalignment while one base (not the origin) was the primary: a base
+  // placed wrong in the room does that to every device that leans on it. A few in a row and it's refined.
+  uint32_t misalignBase_ = 0;
+  int misalignStrikes_ = 0;
+  double misalignSince_ = 0;
+  static constexpr int kCarryStrikes = 3;
   bool hadTrack_ = false;
   bool calibratedLogged_ = false;
   std::vector<std::string> logs_;
@@ -158,6 +185,7 @@ class DeviceTracker {
   std::vector<std::shared_ptr<const Keyframe>> keyframes_;
   double lastKeyframe_ = -1e300;
   bool lh1Keyframes_ = true;  // SetLh1Keyframes
+  bool lh2KeyframesOff_ = std::getenv("LH_NO_LH2_KEYFRAMES") != nullptr;  // A/B: the old gate for 2.0 light
   bool lh1SweepCheck_ = false;  // SetLh1SweepCheck
   uint64_t foreignSweepSamples_ = 0;
   RotorOffset rotorOffset_;  // SetRotorReference
@@ -165,12 +193,25 @@ class DeviceTracker {
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
   uint64_t framesHandled_ = 0;
+  // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
+  // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that
+  // loses the light live though its recording replays fine (late light the filter has already passed).
+  struct LightDiagnostics {
+    double since = -1;                 // host seconds (steady) the window started
+    int frames = 0, used = 0, late = 0, other = 0, resets = 0;
+    double lateMaxMs = 0;              // how far the latest late frame was behind the filter
+    std::vector<float> behindImuMs;    // each frame's light behind the newest IMU sample
+    double processMaxMs = 0, processSumMs = 0;
+    int processCalls = 0, imu = 0;
+  } lightDiag_;
+  void LogLightDiagnostics(bool force);
   int backwardPulses_ = 0;  // consecutive pulses timestamped behind the filter
   // Output stage (UpdateOutput)
   bool predictOutput_ = true, smoothOutput_ = true;
   // Output glide time constants in s (settings.json "smoothing"; 0 = corrections show at once).
   double smoothPosition_ = kDefaultSmoothing, smoothRotation_ = kDefaultSmoothing;
   bool reportAcceleration_ = true;
+  bool imuDisabled_ = false;
   std::map<uint32_t, double> lastUsed_;
   // consecutive well-lit frames of a base the filter rejected, per sweep axis: a view of
   // the base turned about one rotor's axis spoils only the other axis's angles
@@ -193,6 +234,7 @@ class DeviceTracker {
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
   std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
   std::optional<double> switchedAt_;
+  double handedOverAt_ = -1e9;  // the last switch of primary base: its correction glides (UpdateOutput)
   double acquiredAt_ = 0;
   double firstTrackedAt_ = 0;  // first acquire since this device attached (keyframe votes)
   static constexpr double kVoteSettle = 10;  // s from it before its keyframes may vote a base moved

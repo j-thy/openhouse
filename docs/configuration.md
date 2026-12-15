@@ -17,6 +17,7 @@ Settings are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows.
 | `roommap.json` | Delete it to learn the room from scratch. You can delete it while openhouse is running too, it notices and starts learning again right away (same as **Reset room** in openhouse-overlay) |
 | `hostframe.json` | Where your play area is anchored. Delete it to re-anchor |
 | `settings.json` | openhouse's settings, see below |
+| `language.txt` | The language the apps use (`en`, `tr`, `ja`, `zh-Hans`, `ru`, `ko`). Delete it to go back to your system's language |
 | `preinit/` | Optional device configs, see [preinit](#devices-at-startup-preinit) |
 
 If you used the openhouse page in SteamVR's settings in an older version, your settings there are moved into `settings.json` the first time the new version starts.
@@ -29,10 +30,13 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
   "roles": { "LHR-180D3882": "generic_tracker" },
   "controllers": { "left": "LHR-8F9BE6F2", "right": "LHR-13DA81D1" },
   "disabledDevices": ["LHR-0AC3E7C8"],
+  "disableImuDevices": ["LHR-61420433"],
   "positionSmoothingMs": 60,
   "rotationSmoothingMs": 60,
   "predictWithAcceleration": true,
   "useSteamVRRooms": true,
+  "showRepeatersInSteamVR": true,
+  "baseStations": { "manage": true, "autoPower": true, "sleep": "standby" },
   "mixedLight": { "enabled": true, "controllers": true, "trackers": true, "scout": true, "rotorReference": true, "preferLh2": false }
 }
 ```
@@ -42,9 +46,14 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker |
 | `controllers` | Which controller is left and which is right |
 | `disabledDevices` | openhouse ignores these devices completely |
+| `disableImuDevices` | Ignores the IMU on these devices and tracks them optically only (useful for devices with a broken or noisy IMU) |
 | `positionSmoothingMs`, `rotationSmoothingMs` | How long a tracking correction takes to show up, 60 ms by default. Lower means less delay, but small corrections can show up as tiny jumps. 0 turns it off |
+| `hideLostDevices` | SteamVR only: hides a controller or tracker that loses tracking. Off keeps it where it was last seen until it's found again. On by default |
+| `lostGraceMs` | With `hideLostDevices` on, waits up to this many ms (0–500, the overlay's "Hide after" slider) before hiding a lost device, so short dropouts don't make it blink out. 0 (hidden at once) by default; 150 covers most dropouts |
 | `predictWithAcceleration` | Helps SteamVR predict where your controllers will be during fast motion. On by default |
 | `useSteamVRRooms` | See [below](#use-steamvrs-rooms). On by default |
+| `showRepeatersInSteamVR` | Lists Doorman repeaters in SteamVR's device list, for their status. On by default. Restart SteamVR after changing it |
+| `baseStations` | Turning base stations on and off over Bluetooth: `manage` turns it on, `autoPower` turns them on and off with SteamVR/Monado, `sleep` is `standby` or `off` for 2.0 base stations. See [Base stations](basestations.md#turning-base-stations-on-and-off) |
 | `mixedLight` | Mixed 1.0 and 2.0 base stations, off by default. `"mixedLight": true` is enough to turn it on. See [Base stations](basestations.md#mixed-10-and-20-base-stations-experimental) |
 
 ## Use SteamVR's rooms
@@ -74,6 +83,7 @@ You don't need any of these normally. On Linux, put them in SteamVR's launch opt
 | `LH_LOG_LEVEL=DEBUG` | Shows DEBUG logs in SteamVR's logs (`INFO` by default, also `WARN` and `ERR`) |
 | `LH_TELEMETRY_PORT=N` | The port openhouse-overlay connects to (36840 by default, `0` turns it off, and the overlay with it) |
 | `LH_CAPTURE=DIR` | Records the whole session from the start into a folder |
+| `LH_NO_RECENT_CAPTURE=1` | Don't keep the last few minutes of tracking data (**Save last 5 minutes** in the overlay). It uses up to about 100 MB in openhouse's `recordings/recent` folder |
 | `LH_NO_POWER_OFF_ON_EXIT=1` | Don't turn off devices when SteamVR exits, overrides SteamVR's setting |
 | `LH_STOCK_HMD=1` / `LH_NO_STOCK_HMD=1` | Always/never load SteamVR's display driver for the headset |
 | `LH_STOCK_DRIVER=PATH` | Where SteamVR's original driver is, if it's not next to ours |
@@ -88,3 +98,5 @@ You don't need any of these normally. On Linux, put them in SteamVR's launch opt
 | `LH_REPLAY=FILE.lhraw` | Run the driver on a recording instead of your devices |
 | `LH_STOCK_FILTER=1` | Turns off openhouse's tracking improvements and uses the stock driver's tracking |
 | `LH_EVALUATE_ROOM=1` | Freezes the room (development) |
+| `LH_SOLVER_THREADS=N` | Threads for the room solver (4 by default). `1` makes replays come out the same every time (development) |
+| `LH_NO_LH2_KEYFRAMES=1` | Turns off the room solver for 2.0 base stations, as in earlier versions (development, for comparisons) |

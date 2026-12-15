@@ -2,6 +2,7 @@
 // firmware (1.0 base stations, doorman dongles, trackers' and controllers' radios), with a guided
 // window for each. Windows and Linux; everything it needs is linked in, and the firmware files
 // come from the package's firmwares/ folder.
+#include <cctype>
 #include <string>
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -12,10 +13,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <iterator>
 #include <vector>
 
 #include "common/crash_log.hpp"
+#include "common/desktop_identity.hpp"
+#include "common/ui_fonts.hpp"
+#include "common/ui_scale.hpp"
 #include "logo_rgba.h"
+#include "system.hpp"
 #include "ui.hpp"
 
 #ifdef _WIN32
@@ -45,32 +51,69 @@ int Run(const std::string& mode) {
 #endif
     return 1;
   }
-  GLFWwindow* window = glfwCreateWindow(1000, 720, "openhouse installer", nullptr, nullptr);
+  constexpr int kBaseW = 1000, kBaseH = 720;
+  const char* snapshot = std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT");
+  lh::ui::ScaleChoice scaleChoice = lh::ui::LoadScaleChoice();
+  float activeScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, nullptr, snapshot != nullptr);
+  lh::ui::DesktopIdentity("openhouse-installer", "openhouse.png", "openhouse installer");   // Wayland: the icon comes from the menu entry of that name
+  GLFWwindow* window = lh::ui::CreateFixedAspectWindow(kBaseW, kBaseH, activeScale, "openhouse installer");
   if (!window) { glfwTerminate(); return 1; }
+  bool scaleDirty = false, scaleSave = false;
+  glfwSetWindowUserPointer(window, &scaleDirty);
+  glfwSetWindowContentScaleCallback(window, [](GLFWwindow* w, float, float) {
+    if (auto* dirty = static_cast<bool*>(glfwGetWindowUserPointer(w))) *dirty = true;
+  });
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
   GLFWimage icon{openhouse::overlay::kLogoSize, openhouse::overlay::kLogoSize, const_cast<unsigned char*>(openhouse::overlay::kLogoRgba)};
   glfwSetWindowIcon(window, 1, &icon);
   ImGui::CreateContext();
-  Ui::SetUpImGui();
+  lh::ui::AppFonts fonts;
+  Ui::SetUpImGui(activeScale);
   ImGui_ImplGlfw_InitForOpenGL(window, true);
   ImGui_ImplOpenGL2_Init();
   {
     Ui ui;
     ui.SetLogo(UploadRgba(openhouse::overlay::kLogoRgba, openhouse::overlay::kLogoSize, openhouse::overlay::kLogoSize));
+    if (!snapshot) {
+      ui.SetScaleDrawer([&] {
+        if (lh::ui::DrawScaleCombo("##scale", scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+          scaleDirty = true;
+          scaleSave = true;
+        }
+      });
+    }
     // Testing without a screen: OPENHOUSE_INSTALLER_PAGE picks the page, OPENHOUSE_INSTALLER_SNAPSHOT=FILE.ppm
     // writes the frame drawn after ~2 s and exits.
     if (const char* page = std::getenv("OPENHOUSE_INSTALLER_PAGE")) ui.ShowForTest(page);
     if (mode == "--update") ui.StartSelfUpdate();
     else if (mode == "--install" || mode == "--repair") ui.StartAutoInstall();
     else if (mode == "--uninstall") ui.StartAutoUninstall();
-    const char* snapshot = std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT");
+    else if (mode == "--dongles") ui.StartDongleUpdate();
     int frame = 0;
     while (!glfwWindowShouldClose(window) && !ui.QuitRequested()) {
       glfwWaitEventsTimeout(1.0 / 30);  // keeps redrawing for progress bars and device lists
+      if (scaleDirty && !snapshot) {
+        scaleDirty = false;
+        const float nextScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, nullptr, false, window);
+        if (std::fabs(nextScale - activeScale) > 0.001f) {
+          activeScale = nextScale;
+          lh::ui::ApplyWindowScale(window, kBaseW, kBaseH, activeScale);
+          Ui::SetUpImGui(activeScale);
+        }
+        if (scaleSave) {
+          lh::ui::SaveScaleChoice(scaleChoice);
+          scaleSave = false;
+        }
+      }
       ImGui_ImplOpenGL2_NewFrame();
       ImGui_ImplGlfw_NewFrame();
+      fonts.Apply();
       ImGui::NewFrame();
+      if (!snapshot && lh::ui::HandleScaleShortcuts(scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+        scaleDirty = true;
+        scaleSave = true;
+      }
       ui.Draw(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
       ImGui::Render();
       int w, h;
@@ -94,10 +137,13 @@ int Run(const std::string& mode) {
       glfwSwapBuffers(window);
     }
   }
-  // Scans finish on their own threads: let the last one end before the process does (bounded).
+  // Gone from the screen at once: what's left below can take a moment (on Windows a USB call can).
+  glfwHideWindow(window);
+  // Scans finish on their own threads: let the last one end before the process does (bounded: a scan
+  // checks g_closing between requests, so it stops within one).
   openhouse::installer::g_closing = true;
   std::unique_lock devices(openhouse::installer::g_deviceMutex, std::defer_lock);
-  for (int i = 0; i < 100 && !devices.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  for (int i = 0; i < 30 && !devices.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   ImGui_ImplOpenGL2_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImGui::DestroyContext();
@@ -109,8 +155,47 @@ int Run(const std::string& mode) {
 
 // --update (the overlay's Update / Reinstall): download the latest release and hand over to its
 // installer; --install (that installer) and --repair (the overlay's Fix, from the package kept at
-// install): install right away; --uninstall (its Uninstall openhouse): uninstall right away.
+// install): install right away; --uninstall (its Uninstall openhouse): uninstall right away;
+// --dongles (the overlay's firmware warning): the dongle update, closing SteamVR / Monado for it.
+// --url LINK: an openhouse:// link (SteamVR's firmware Update button on a device): the dongle update.
 int main(int argc, char** argv) {
   lh::crash::Install("openhouse-installer");
-  return Run(argc > 1 ? argv[1] : "");
+  std::string mode = argc > 1 ? argv[1] : "";
+  // openhouse://update-dongles?device=SERIAL: the updater starts that device at once
+  std::string device;
+  if (mode == "--url" && argc > 2) {
+    const std::string link = argv[2];
+    const size_t k = link.find("device=");
+    if (k != std::string::npos) device = link.substr(k + 7, link.find('&', k) - (k + 7));
+    std::erase_if(device, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '-'; });
+  }
+  if (mode == "--dongles" && argc > 3 && std::string(argv[2]) == "--device") device = argv[3];
+  if (mode == "--url") {
+#ifdef _WIN32
+    // Started by SteamVR: out of its job first, or closing SteamVR for the update closes this too.
+    wchar_t self[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, self, DWORD(std::size(self)));
+    std::wstring command = L"\"" + std::wstring(self) + L"\" --dongles";
+    if (!device.empty()) command += L" --device " + std::wstring(device.begin(), device.end());
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      return 0;
+    }
+#endif
+    mode = "--dongles";   // not in a job (or no breakaway allowed): run here
+  }
+  // The dongle update (SteamVR's Update button, the overlay's firmware warning): openhouse-updater's,
+  // which works with VR running. This installer's own pages only for a package without it.
+  if (mode == "--dongles") {
+    if (const auto updater = openhouse::installer::UpdaterApp(); !updater.empty()) {
+      if (device.empty()) openhouse::installer::StartApp(updater);
+      else openhouse::installer::StartApp(updater, {"--device", device});
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));   // StartApp's thread starts it
+      return 0;
+    }
+  }
+  return Run(mode);
 }

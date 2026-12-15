@@ -2,10 +2,14 @@
 // crash safety, and raw 2 Mbit radio test commands. Same code for both flash variants.
 #include <string.h>
 #include "tusb.h"
+#include "device/dcd.h"      /* the event ids, for tud_event_hook_cb */
 #include "dongle.h"
 #include "doorman_link.h"
 #include "link.h"
 #include "banks.h"
+#include "target.h"
+#include "ohsign.h"
+#include "ohsign_key.h"   /* build/, from scripts/ohsign.py: the signing key (none: a test build) */
 
 #ifndef VARIANT_SD
 #error "build with -DVARIANT_SD=0 or 1"
@@ -15,22 +19,113 @@
 #endif
 
 extern uint32_t __isr_vector[];
-#if BOARD_NORDIC_DFU
-#define LED_PIN 6    /* P0.06: green LED, active low (Holyiot 21017 and PCA10059 alike) */
-#define LED_ON()  (NRF_P0->OUTCLR = 1u << LED_PIN)
-#define LED_OFF() (NRF_P0->OUTSET = 1u << LED_PIN)
+#if !BOARD_HAS_LED
+/* A board whose LED (if any) isn't known (the Index radio, generic boards): never drive a pin we don't own. */
+#define LED_INIT() do {} while (0)
+#define LED_ON()   do {} while (0)
+#define LED_OFF()  do {} while (0)
 #else
-#define LED_PIN 15   /* P0.15: Pro Micro / nice!nano LED, active high */
-#define LED_ON()  (NRF_P0->OUTSET = 1u << LED_PIN)
-#define LED_OFF() (NRF_P0->OUTCLR = 1u << LED_PIN)
+#define LED_PIN BOARD_LED_PIN
+#define LED_GPIO (BOARD_LED_PORT ? NRF_P1 : NRF_P0)
+#define LED_INIT() (LED_GPIO->PIN_CNF[LED_PIN] = 1)
+#if BOARD_LED_ACTIVE_LOW
+#define LED_ON()  (LED_GPIO->OUTCLR = 1u << LED_PIN)
+#define LED_OFF() (LED_GPIO->OUTSET = 1u << LED_PIN)
+#else
+#define LED_ON()  (LED_GPIO->OUTSET = 1u << LED_PIN)
+#define LED_OFF() (LED_GPIO->OUTCLR = 1u << LED_PIN)
 #endif
+#endif
+
+/* LEDs on PWM0 at 1 kHz, so they can pulse. A first-edge-rising PWM is low for COMP of TOP counts: an active-low
+   LED is lit for COMP, an active-high one for TOP - COMP. A board with an RGB LED (the PCA10059 and the Holyiot
+   21017, a copy of it) shows everything on it; other boards on their one LED. */
+#ifndef BOARD_HAS_WS2812_SPI
+#define BOARD_HAS_WS2812_SPI 0
+#endif
+#define HAVE_RGB (BOARD_HAS_RGB || BOARD_HAS_WS2812_SPI)
+#if BOARD_HAS_WS2812_SPI
+/* Single WS2812B driven over 4 MHz SPIM2 (one 8-bit SPI frame per WS2812 bit: 0x70 = 1, 0x40 = 0). */
+static uint8_t ws_buf[24];
+static uint8_t ws_on;
+static void led_ws_init(void)
+{
+  NRF_SPIM2->PSEL.SCK  = BOARD_WS2812_SCK_PIN;
+  NRF_SPIM2->PSEL.MOSI = BOARD_WS2812_MOSI_PIN;
+  NRF_SPIM2->PSEL.MISO = 0xFFFFFFFFu;
+  NRF_SPIM2->CONFIG = 0;
+  NRF_SPIM2->FREQUENCY = 0x40000000u;         /* 4 Mbps */
+  NRF_SPIM2->ENABLE = 7;
+  ws_on = 1;
+}
+static void led_set(uint8_t r, uint8_t g, uint8_t b)
+{
+  static uint32_t last = 0xFFFFFFFFu;
+  if (!ws_on) led_ws_init();
+  /* Scale 0-255 down to 0-31 so a bare WS2812B isn't blinding. */
+  const uint32_t grb = ((uint32_t)(g >> 3) << 16) | ((uint32_t)(r >> 3) << 8) | (uint32_t)(b >> 3);
+  if (grb == last) return;
+  last = grb;
+  /* EasyDMA may still be reading ws_buf. Wait here in the main loop, after link_poll(), before
+     reusing the buffer. A full 24-byte SPI transfer takes 48 us on the wire at 4 Mbps. */
+  while (NRF_SPIM2->EVENTS_STARTED && !NRF_SPIM2->EVENTS_END) {}
+  NRF_SPIM2->EVENTS_STARTED = 0;
+  NRF_SPIM2->EVENTS_END = 0;
+  for (int i = 0; i < 24; i++) ws_buf[i] = ((grb >> (23 - i)) & 1u) ? 0x70u : 0x40u;
+  NRF_SPIM2->TXD.PTR = (uint32_t)ws_buf;
+  NRF_SPIM2->TXD.MAXCNT = sizeof ws_buf;
+  NRF_SPIM2->TASKS_START = 1;
+}
+#elif BOARD_HAS_LED
+#if BOARD_HAS_RGB
+static const uint8_t led_pins[3] = { BOARD_RGB_R_PIN, BOARD_RGB_G_PIN, BOARD_RGB_B_PIN };
+#define LED_N 3
+#else
+static const uint8_t led_pins[1] = { BOARD_LED_PORT * 32 + BOARD_LED_PIN };
+#define LED_N 1
+#endif
+#define LED_ACTIVE_LOW BOARD_LED_ACTIVE_LOW
+#define RGB_TOP 1000u
+static uint16_t led_seq[4];
+static uint8_t led_pwm_on;
+static void led_pwm_init(void)
+{
+  for (int i = 0; i < LED_N; i++) NRF_PWM0->PSEL.OUT[i] = led_pins[i];
+  for (int i = LED_N; i < 4; i++) NRF_PWM0->PSEL.OUT[i] = 0xFFFFFFFFu;
+  NRF_PWM0->MODE = 0; NRF_PWM0->PRESCALER = 4;              /* 1 MHz */
+  NRF_PWM0->COUNTERTOP = RGB_TOP;
+  NRF_PWM0->DECODER = 2;                                    /* individual: one value per channel */
+  NRF_PWM0->LOOP = 0;
+  NRF_PWM0->SEQ[0].PTR = (uint32_t)led_seq; NRF_PWM0->SEQ[0].CNT = 4;
+  NRF_PWM0->SEQ[0].REFRESH = 0; NRF_PWM0->SEQ[0].ENDDELAY = 0;
+  NRF_PWM0->ENABLE = 1;
+  led_pwm_on = 1;
+}
+/* Brightness 0-255 per LED (r, g, b; a one-LED board takes r). Restarts the sequence so the values apply; after
+   it the PWM keeps the last ones. */
+static void led_set(uint8_t r, uint8_t g, uint8_t b)
+{
+  static uint8_t last[3] = { 1, 1, 1 };
+  if (!led_pwm_on) led_pwm_init();
+  const uint8_t v[3] = { r, g, b };
+  if (!memcmp(v, last, LED_N)) return;
+  memcpy(last, v, 3);
+  for (int i = 0; i < LED_N; i++) {
+    const uint16_t c = (uint16_t)(v[i] * RGB_TOP / 255u);
+    led_seq[i] = LED_ACTIVE_LOW ? c : (uint16_t)(RGB_TOP - c);
+  }
+  NRF_PWM0->TASKS_SEQSTART[0] = 1;
+}
+#endif
+/* A triangle 0-255-0 over period ms: the slow pulse. */
+static uint8_t pulse(uint32_t now, uint32_t period) { const uint32_t t = now % period, h = period / 2; return (uint8_t)((t < h ? t : period - t) * 255u / h); }
 
 /* ---------- crash record (survives soft resets; outside the linker's RAM region) ---------- */
 typedef struct {
     uint32_t magic, type, pc, lr, psr, cfsr, hfsr, bfar, count, sum;
 } crash_rec_t;
 #define CRASH_MAGIC 0x43525348u   /* "CRSH" */
-#define crash ((volatile crash_rec_t *)0x2003E000)
+#define crash ((volatile crash_rec_t *)CRASH_ADDR)
 #define QUICK_CRASH_LIMIT 3       /* this many crashes in a row (each < 10 s uptime) -> UF2 bootloader */
 
 static uint32_t crash_sum(void) {
@@ -51,7 +146,8 @@ static void enter_bootloader(uint8_t magic) {
     NVIC_SystemReset();
 }
 
-void crash_entry(uint32_t *frame, uint32_t type) {
+/* used: only reached from the fault stubs' asm, which LTO can't see (it dropped them) */
+__attribute__((used)) void crash_entry(uint32_t *frame, uint32_t type) {
     uint32_t n = crash_valid() ? crash->count : 0;
     crash->magic = CRASH_MAGIC; crash->type = type;
     crash->pc = frame ? frame[6] : 0; crash->lr = frame ? frame[5] : 0; crash->psr = frame ? frame[7] : 0;
@@ -84,7 +180,7 @@ void WDT_IRQHandler(void) { crash_entry(0, 5); }   /* runs just before a watchdo
 volatile uint32_t ms_ticks;
 static volatile uint32_t hb_ms;
 static uint8_t safe_mode;
-void systick_c(uint32_t *frame)
+__attribute__((used)) void systick_c(uint32_t *frame)   /* used: called from SysTick_Handler's asm */
 {
     ms_ticks++;
     if (ms_ticks - hb_ms > HANG_MS) { hb_ms = ms_ticks; crash_entry(frame, 6); }
@@ -106,13 +202,89 @@ void USBD_IRQHandler(void) { tud_int_handler(0); }
 
 /* ---------- command handling ---------- */
 static uint32_t boot_resetreas, usb_rx, usb_tx;
-static uint8_t reply[64], pending_reply, pending_action, pending_scan, scan_first;
+enum { REPLY_SIZE = 64, REPLY_CAPACITY = 4 };
+static uint8_t reply[REPLY_SIZE];                   /* latest USB command, for feature GET_REPORT */
+static uint8_t pending_action, pending_arg;
+static struct hid_reply {
+    uint8_t data[REPLY_SIZE], scan_pending, scan_first;
+} replies[REPLY_CAPACITY];
+static uint8_t reply_head, reply_count;
+static uint32_t replies_queued, reply_max_depth, reply_overflows;
+/* USB health, in CMD_STATS (protocol.md). task_gap_max: a starved tud_task() fills its event queue. */
+static uint32_t tu_asserts, tu_assert_line, usb_resets, usb_suspends, usb_defers, task_gap_max;
+/* When the last USB command came, and the gap after it that sends the next unasked CMD_STATS (0: none since boot). */
+static uint32_t cmd_ms, quiet_ms;
+void dm_tu_assert(unsigned line) { __atomic_fetch_add(&tu_asserts, 1, __ATOMIC_RELAXED); tu_assert_line = line; }
+void tud_event_hook_cb(uint8_t rhport, uint32_t id, bool in_isr) {
+    uint32_t *c = id == DCD_EVENT_BUS_RESET ? &usb_resets : id == DCD_EVENT_SUSPEND ? &usb_suspends :
+                  id == USBD_EVENT_FUNC_CALL ? &usb_defers : 0;
+    if (c) __atomic_fetch_add(c, 1, __ATOMIC_RELAXED);
+}
+static void usb_task(void) {
+    static uint32_t done;
+    if (ms_ticks - done > task_gap_max) task_gap_max = ms_ticks - done;
+    tud_task();
+    done = ms_ticks;
+}
+
+/* Command and completion callbacks run in tud_task(), like the main loop's send path.
+   TinyUSB copies a submitted report into its own IN buffer before we reuse the slot. */
+static unsigned reply_index(unsigned offset) { return (reply_head + offset) % REPLY_CAPACITY; }
+
+static void reply_pop(void) {
+    reply_head = (uint8_t)reply_index(1);
+    reply_count--;
+}
+
+static void reply_queue(int scan, uint8_t first) {
+    if (reply_count == REPLY_CAPACITY) {
+        reply_pop();                                /* keep the newest replies on overflow */
+        reply_overflows++;
+    }
+    struct hid_reply *entry = &replies[reply_index(reply_count++)];
+    memcpy(entry->data, reply, sizeof entry->data);
+    entry->scan_pending = scan != 0;
+    entry->scan_first = first;
+    replies_queued++;
+    if (reply_count > reply_max_depth) reply_max_depth = reply_count;
+}
+
+/* Keep a scan's position and command header while its radio work waits for a cycle boundary.
+   Run it even when interrupt IN is busy, so the feature-report path can read its result. */
+static void reply_scan(void) {
+    for (unsigned i = 0; i < reply_count; i++) {
+        struct hid_reply *entry = &replies[reply_index(i)];
+        if (!entry->scan_pending) continue;
+        link_rssi_scan(entry->scan_first, entry->data + 3, 60);
+        entry->scan_pending = 0;
+        if (i + 1 == reply_count) memcpy(reply, entry->data, sizeof reply);
+        return;
+    }
+}
 
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 
 /* Self-update (banks.h): this image runs in one bank, updates go into the other. */
 static uint32_t upd_size, upd_crc;
 static uint8_t upd_open;
+/* Over the air (a repeater's main relaying, remote_run) an update only goes in signed (ohsign.h); over USB anything
+   does. cmd_remote: the command being handled came over the air; upd_remote: some part of this update did. */
+static uint8_t cmd_remote, upd_remote;
+#if OHSIGN_ENFORCE
+static ohsign_budget_t ota_budget __attribute__((section(".noinit")));
+static uint32_t ota_seen_ms;                        /* (0 at every boot: time before a reset doesn't count) */
+#endif
+static int bank_signed(uint32_t b)
+{
+#if OHSIGN_ENFORCE
+    return ohsign_check((const uint8_t *)(b + BANK_IMAGE_OFS), upd_size, OHSIGN_KIND_DONGLE,
+                        OHSIGN_DONGLE_TARGET(BOARD_ID, VARIANT_SD, b == BANK_B), DONGLE_FW_VERSION + 1u, ohsign_pub) == OHSIGN_OK;
+#else
+    (void)b;
+    return 1;                                       /* a test build: nothing checked */
+#endif
+}
 static uint32_t running_bank(void) { return (uint32_t)__isr_vector - BANK_IMAGE_OFS; }
 static uint32_t other_bank(void) { return running_bank() == BANK_A ? BANK_B : BANK_A; }
 static void nvmc_ready(void) { while (!NRF_NVMC->READY) {} }
@@ -135,12 +307,13 @@ static void nvmc_write(uint32_t addr, const uint8_t *src, uint32_t n)
     NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren; nvmc_ready();
 }
 
-static void handle(const uint8_t *in, uint16_t len) {
+__attribute__((noipa))   /* ohsign_pentest.py calls it */
+static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action) {
     usb_rx++;
-    if (len < 2) return;
-    memset(reply, 0, sizeof reply);
-    reply[0] = in[0]; reply[1] = in[1];
-    uint8_t *d = reply + 3, st = ST_OK;
+    if (len < 2) return 0;
+    memset(out, 0, REPLY_SIZE);
+    out[0] = in[0]; out[1] = in[1];
+    uint8_t *d = out + 3, st = ST_OK;
     switch (in[0]) {
     case CMD_INFO:
         memcpy(d, "OHDG", 4);
@@ -158,24 +331,41 @@ static void handle(const uint8_t *in, uint16_t len) {
         put32(d + 53, *(volatile uint32_t *)0x3000 == 0x51B1E5DB);   /* SoftDevice magic still in flash? */
         d[57] = BOARD_ID;    /* 0 UF2 (Pro Micro style), 1 Holyiot 21017, 2 PCA10059, 3 Kuroshin (Nordic DFU) */
         d[58] = safe_mode;
-        d[59] = running_bank() == BANK_A ? 1 : 2;   /* which bank runs (banks.h) */
-        d[60] = DML_SLOTS;   /* slots it has (0 from firmware before 0x002A: 8) */
+        d[59] = running_bank() == BANK_A ? 1 : 2;  /* which bank runs (banks.h) */
+        d[60] = SLOTS_ON;    /* slots it has (0 from firmware before 0x002A: 8) */
         break;
-    case CMD_STATS: put32(d, usb_rx); put32(d + 4, usb_tx); put32(d + 8, ms_ticks); break;
+    case CMD_STATS:
+        put32(d, usb_rx); put32(d + 4, usb_tx); put32(d + 8, ms_ticks);
+        /* Cumulative enqueues (including replacements), high-water mark, oldest replies dropped. */
+        put32(d + 12, replies_queued); put32(d + 16, reply_max_depth); put32(d + 20, reply_overflows);
+        put16(d + 24, tu_asserts); put16(d + 26, tu_assert_line); put16(d + 28, usb_resets); put16(d + 30, usb_suspends);
+        put32(d + 32, usb_defers); put16(d + 36, task_gap_max);   /* under HANG_MS, or an erase */
+        put32(d + 38, ms_ticks - cmd_ms);
+        break;
     case CMD_BANK_BEGIN: {
         uint32_t size, crc; memcpy(&size, in + 2, 4); memcpy(&crc, in + 6, 4);
         if (!size || size > BANK_IMAGE_MAX || (size & 3)) { st = ST_BAD_ARG; break; }
+#if OHSIGN_ENFORCE
+        if (cmd_remote) {                           /* it erases: rationed over the air */
+            const uint32_t now = ms_ticks;
+            const int ok = ohsign_take(&ota_budget, now - ota_seen_ms);
+            ota_seen_ms = now;
+            if (!ok) { st = ST_LIMIT; break; }
+        }
+#endif
         const uint32_t b = other_bank();
         nvmc_erase(b, BANK_IMAGE_OFS + ((size + 0xFFFu) & ~0xFFFu));   /* header page first: invalid until commit */
-        upd_size = size; upd_crc = crc; upd_open = 1;
+        upd_size = size; upd_crc = crc; upd_open = 1; upd_remote = cmd_remote;
         put32(d, b);
         break;
     }
     case CMD_BANK_WRITE: {
         uint32_t off; memcpy(&off, in + 2, 4);
         const uint8_t n = in[6];
-        if (!upd_open || n > 56 || (n & 3) || (off & 3) || off + n > upd_size || len < 7u + n) { st = ST_BAD_ARG; break; }
+        /* (off > upd_size - n, not off + n > upd_size: a huge offset wrapped around and wrote below the image) */
+        if (!upd_open || n > 56 || (n & 3) || (off & 3) || n > upd_size || off > upd_size - n || len < 7u + n) { st = ST_BAD_ARG; break; }
         const uint32_t a = other_bank() + BANK_IMAGE_OFS + off;
+        upd_remote |= cmd_remote;
         nvmc_write(a, in + 7, n);
         if (memcmp((const void *)a, in + 7, n)) st = ST_TIMEOUT;   /* didn't stick */
         break;
@@ -183,20 +373,21 @@ static void handle(const uint8_t *in, uint16_t len) {
     case CMD_BANK_COMMIT: {
         const uint32_t b = other_bank();
         if (!upd_open || bank_crc32((const uint8_t *)(b + BANK_IMAGE_OFS), upd_size) != upd_crc) { st = ST_BAD_ARG; break; }
+        if ((upd_remote || cmd_remote) && !bank_signed(b)) { upd_open = 0; st = ST_UNSIGNED; break; }   /* never bootable */
         const bank_header_t *cur = (const bank_header_t *)running_bank();
         const bank_header_t h = { BANK_MAGIC, cur->seq + 1, upd_size, upd_crc, cur->origin };   /* same stub payload chain */
         nvmc_write(b, (const uint8_t *)&h, sizeof h);
         if (!bank_valid(b)) { st = ST_TIMEOUT; break; }
         upd_open = 0;
-        pending_action = CMD_RESET;                 /* the stub boots the newest valid bank */
+        *action = CMD_RESET;                        /* the stub boots the newest valid bank */
         put32(d, h.seq);
         break;
     }
     case 0x7D: {                                /* read memory: [addr u32][n <= 56]; flash, UICR, FICR, RAM */
         uint32_t a; memcpy(&a, in + 2, 4);
         uint8_t n = in[6] > 56 ? 56 : in[6];
-        const int ok = (a < 0x100000u && a + n <= 0x100000u) || (a >= 0x10000000u && a + n <= 0x10002000u) ||
-                       (a >= 0x20000000u && a + n <= 0x20040000u);
+        const int ok = (a < CHIP_FLASH_END && a + n <= CHIP_FLASH_END) || (a >= 0x10000000u && a + n <= 0x10002000u) ||
+                       (a >= RAM_BASE && a + n <= CHIP_RAM_END);
         if (!ok) { st = ST_BAD_ARG; break; }
         put32(d, a); d[4] = n; memcpy(d + 5, (const void *)a, n);
         break;
@@ -215,13 +406,35 @@ static void handle(const uint8_t *in, uint16_t len) {
         break;
     case CMD_ECHO: memcpy(d, in + 2, len - 2 > 61 ? 61 : len - 2); break;
     case CMD_DFU_UF2: case CMD_DFU_SERIAL: case CMD_RESET: case CMD_CRASH_TEST:
-        pending_action = in[0]; d[0] = in[2]; break;   /* done after the reply has gone out */
+        *action = in[0]; d[0] = len > 2 ? in[2] : 0; break;   /* after the reply has gone out */
     case CMD_CLEAR_CRASH: crash->magic = 0; NRF_POWER->GPREGRET2 = 0; break;
-    case CMD_RADIO_RSSI_SCAN: scan_first = in[2]; pending_scan = 1; return;   /* runs between cycles */
+    case CMD_RADIO_RSSI_SCAN: if (len < 3) st = ST_BAD_ARG; break;   /* runs between cycles */
     default: if (!link_cmd(in, d, &st)) st = ST_BAD_CMD;
     }
-    reply[2] = st;
-    pending_reply = 1;
+    out[2] = st;
+    return 1;
+}
+
+/* A repeater: a command its main relayed over the air (link_remote_take). Only its info and self-update (banks.h)
+   are taken; the reply goes back with the next SREPs. A commit's restart waits a moment, so that reply gets out. */
+static uint32_t remote_reset_ms;
+static void remote_run(void) {
+    if (reply_count || pending_action) return;      /* a USB command's reply still going out: next pass */
+    uint8_t in[64];
+    const int n = link_remote_take(in);
+    if (n < 2) return;
+    const uint8_t c = in[0];
+    if (c != CMD_INFO && c != CMD_BANK_BEGIN && c != CMD_BANK_WRITE && c != CMD_BANK_COMMIT) {
+        const uint8_t r[3] = { c, in[1], ST_BAD_CMD };
+        link_remote_reply(r, 3);
+        return;
+    }
+    uint8_t out[REPLY_SIZE], action = 0;
+    cmd_remote = 1;
+    handle(in, (uint16_t)n, out, &action);
+    cmd_remote = 0;
+    link_remote_reply(out, c == CMD_INFO ? REPLY_SIZE : 3 + 8);
+    if (action == CMD_RESET) { remote_reset_ms = ms_ticks + 600; if (!remote_reset_ms) remote_reset_ms = 1; }
 }
 
 static void do_action(uint8_t a, uint8_t arg) {
@@ -249,7 +462,14 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t id, hid_report_type_t t, uin
 }
 void tud_hid_set_report_cb(uint8_t itf, uint8_t id, hid_report_type_t t, const uint8_t *buf, uint16_t n) {
     (void)itf; (void)t;
-    if (id == 0 && n) handle(buf, n);
+    if (id != 0 || !n) return;
+    uint8_t action = 0;
+    const int replied = handle(buf, n, reply, &action);
+    cmd_ms = ms_ticks; quiet_ms = 2000;         /* after handle(): a polled CMD_STATS tells the gap before it */
+    if (!replied) return;
+    const int scan = buf[0] == CMD_RADIO_RSSI_SCAN && reply[2] == ST_OK;
+    reply_queue(scan, scan ? buf[2] : 0);
+    if (action) { pending_action = action; pending_arg = reply[3]; }
 }
 
 /* The next report for an interface: on interface 0 a reply first; slot s's stream
@@ -258,7 +478,17 @@ static void usb_send_next(uint8_t itf)
 {
     static uint8_t rep[DONGLE_NIF][64];
     if (!tud_mounted() || !tud_hid_n_ready(itf)) return;
-    if (itf == 0 && pending_reply) { tud_hid_n_report(0, 0, reply, 64); usb_tx++; pending_reply = 0; return; }
+    if (itf == 0 && reply_count) {
+        const struct hid_reply *entry = &replies[reply_head];
+        /* A pending scan holds its place while interface 0 streams. */
+        if (!entry->scan_pending) {
+            if (tud_hid_n_report(0, 0, entry->data, REPLY_SIZE)) {
+                usb_tx++;
+                reply_pop();
+            }
+            return;
+        }
+    }
     if (link_stream_pop(rep[itf], itf)) tud_hid_n_report(itf, 0, rep[itf], 64);
 }
 /* A report went out: queue the next one right away. Queued only from the main loop, the endpoint sat
@@ -273,7 +503,7 @@ void tud_hid_report_complete_cb(uint8_t itf, uint8_t const *report, uint16_t len
 static void usb_service(void)              /* also called while the link waits inside a cycle */
 {
     hb_ms = ms_ticks;
-    tud_task();
+    usb_task();
     for (uint8_t itf = 0; itf < DONGLE_NIF; itf++) usb_send_next(itf);
 }
 
@@ -281,7 +511,7 @@ int main(void) {
     SCB->VTOR = (uint32_t)__isr_vector;     /* our own table, whatever the bootloader/MBR set */
     NRF_NVMC->ICACHECNF = NVMC_ICACHECNF_CACHEEN_Msk;   /* off after reset: every fetch waited on flash (decoding ~3x slower) */
     __DSB(); __ISB();
-#if BOARD_PCA10059
+#if BOARD_REGOUT0_3V0
     /* The PCA10059 runs straight off USB (VDDH), and a blank chip sets its GPIO supply (REGOUT0) to
        1.8 V: too low to light the LEDs well. Like Nordic's board code: once, 3.0 V. Only clears bits
        of a UICR word still at its erased value, so no erase, and only when nothing set it yet. */
@@ -295,7 +525,7 @@ int main(void) {
     }
 #endif
     __enable_irq();                         /* don't rely on the bootloader leaving PRIMASK clear */
-    NRF_P0->PIN_CNF[LED_PIN] = 1; LED_ON();   /* LED on: main() reached */
+    LED_INIT(); LED_ON();                   /* LED on: main() reached */
     boot_resetreas = NRF_POWER->RESETREAS;
     NRF_POWER->RESETREAS = 0xFFFFFFFF;
     if (boot_resetreas & (POWER_RESETREAS_RESETPIN_Msk) || boot_resetreas == 0) NRF_POWER->GPREGRET2 = 0;
@@ -307,7 +537,7 @@ int main(void) {
     hb_ms = 0;
     SysTick_Config(SystemCoreClock / 1000);
     NVIC_SetPriority(SysTick_IRQn, 0);      /* above USB and everything else: the hang detector */
-    NRF_P0->PIN_CNF[LED_PIN] = 1;           /* output */
+    LED_INIT();                             /* output */
     NVIC_SetPriority(USBD_IRQn, 2);
     NVIC_SetPriority(POWER_CLOCK_IRQn, 2);
 
@@ -334,13 +564,63 @@ int main(void) {
         NRF_WDT->RR[0] = WDT_RR_RR_Reload;
 #endif
         hb_ms = ms_ticks;
-        tud_task();
+        usb_task();
         if (ms_ticks > 10000 && NRF_POWER->GPREGRET2 && !safe_mode) NRF_POWER->GPREGRET2 = 0;   /* stable: not a quick crash */
         if (!safe_mode) link_poll();        /* one TDMA cycle; services USB through usb_service() */
-        if (pending_scan) { pending_scan = 0; link_rssi_scan(scan_first, reply + 3, 60); reply[2] = ST_OK; pending_reply = 1; }
+        reply_scan();
         usb_service();
-        if (pending_action && !pending_reply) { uint8_t a = pending_action; pending_action = 0; do_action(a, reply[3]); }
-        uint32_t period = tud_mounted() ? 1000 : 200;
-        if (ms_ticks % period < period / 10) LED_ON(); else LED_OFF();
+        remote_run();
+        if (remote_reset_ms && (int32_t)(ms_ticks - remote_reset_ms) >= 0) NVIC_SystemReset();   /* the stub boots the new bank */
+        /* A new assert, or commands stopped coming (an open driver sends several a second): send CMD_STATS unasked
+           (seq 0, which no host uses). Interrupt IN still works when OUT is stuck, so the driver logs it. Sent
+           straight to an idle IN, never through replies[], so it can't evict a real reply or hold up remote_run();
+           an unsent one is retried on a later pass. */
+        static uint16_t asserts_told;
+        static uint32_t told_ms;
+        const int quiet = quiet_ms && ms_ticks - cmd_ms >= quiet_ms;
+        if (((uint16_t)tu_asserts != asserts_told || quiet) && !reply_count && tud_hid_n_ready(0) &&
+            ms_ticks - told_ms >= 1000) {
+            const uint8_t q[2] = { CMD_STATS, 0 };
+            uint8_t out[REPLY_SIZE], action = 0;
+            const uint16_t asserts = (uint16_t)tu_asserts;
+            handle(q, 2, out, &action);
+            usb_rx--;                                   /* (not a host command) */
+            if (tud_hid_n_report(0, 0, out, REPLY_SIZE)) {
+                usb_tx++; asserts_told = asserts; told_ms = ms_ticks;
+                if (quiet && quiet_ms < 0x80000000u) quiet_ms *= 2;
+            }
+        }
+        if (pending_action && !reply_count) { uint8_t a = pending_action; pending_action = 0; do_action(a, pending_arg); }
+        /* Repeater: relaying = solid (green); attached, nothing to relay = slow pulse (orange), or 1 s on and
+           1 s off on a plain LED; weak signal to its main = fast flash (orange); looking for a main = a short
+           blink twice a second (blue). A main keeps its blink, once a second. */
+        const int sat = link_led();
+        uint32_t period = 1000, on = 900;
+        if (sat == 0) { period = 500; on = 100; }
+        else if (sat == 1) { period = 2000; on = 1000; }
+        else if (sat == 2) { period = 1000; on = 1000; }
+        else if (sat == 3) { period = 150; on = 75; }
+        else { period = tud_mounted() ? 1000 : 200; on = period / 10; }
+        const int lit = ms_ticks % period < on; (void)lit;   /* (no LED on some boards) */
+#if BOARD_HAS_LED || BOARD_HAS_WS2812_SPI
+        /* The light goes dark once nothing has changed for a minute, so a dongle doesn't light up a room
+           all night. It's on after power-up and while pairing is open. */
+        static uint32_t shown = ~0u, changed_ms;
+        const uint32_t state = link_led_state() | (tud_mounted() ? 0x80000000u : 0);
+        if (state != shown) { shown = state; changed_ms = ms_ticks; }
+        const int awake = link_pairing() || ms_ticks - changed_ms < 60000u;
+        const uint8_t pl = pulse(ms_ticks, 2000);
+#if HAVE_RGB
+        LED_OFF();                                              /* (its plain green LED: the RGB one shows it all) */
+        if (!awake) led_set(0, 0, 0);
+        else if (sat == 2) led_set(0, 255, 0);
+        else if (sat == 1) led_set(pl, (uint8_t)(pl * 2 / 5), 0);
+        else if (sat == 3) led_set(lit ? 255 : 0, lit ? 100 : 0, 0);
+        else if (sat == 0) led_set(0, 0, lit ? 255 : 0);
+        else led_set(0, lit ? 255 : 0, 0);                      /* a main: green, its blink */
+#else
+        led_set(!awake ? 0 : sat == 1 ? pl : lit ? 255 : 0, 0, 0);
+#endif
+#endif
     }
 }
